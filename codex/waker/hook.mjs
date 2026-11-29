@@ -345,6 +345,8 @@ async function input() {
 async function main() {
   const event = await input();
   const data = dataDirOf(process.env);
+  // ChatGPT desktop identifies as Codex but is served without the plugin relay.
+  const desktop = Boolean(process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE);
   switch (event.hook_event_name) {
     case "PreToolUse": {
       const reason = refusal(event.tool_name);
@@ -360,7 +362,7 @@ async function main() {
         );
         return;
       }
-      await beforeWait(data, event);
+      if (!desktop) await beforeWait(data, event);
       return;
     }
     case "PostToolUse": {
@@ -369,19 +371,16 @@ async function main() {
       if (named === null || typeof thread !== "string") return;
       const document = documentOfCall(named.tool, event.tool_input, event.tool_response);
       if (document === null) return;
-      leaveNote(data, { thread, server: named.server, document, at: Date.now() });
-      await ensureWatcher(data);
-      // ChatGPT's desktop app, which sets this for the app server it runs, wakes its chats with
-      // Artwork's panel instead (`wake-panel`), so the plugin has nothing to say there.
-      if (process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE) return;
+      if (!desktop) {
+        leaveNote(data, { thread, server: named.server, document, at: Date.now() });
+        await ensureWatcher(data);
+      }
       const told = toldFile(data, thread);
       const checked = checkedAt(told);
       if (checked !== null && Date.now() - checked < RECHECK_MS) return;
-      const { why, shown } = await cantWake(
-        thread,
-        homeOf(process.env),
-        sourceOf(event.transcript_path),
-      );
+      const { why, shown } = desktop
+        ? { why: "the Codex plugin relay is unavailable in ChatGPT desktop", shown: false }
+        : await cantWake(thread, homeOf(process.env), sourceOf(event.transcript_path));
       if (checked === null) {
         if (why !== null && claimTelling(told))
           process.stdout.write(JSON.stringify(cantWakeOutput(why)));
@@ -407,7 +406,7 @@ async function main() {
       return;
     }
     case "SessionStart":
-      await sessionStart(data, event.session_id);
+      if (!desktop) await sessionStart(data, event.session_id);
       return;
     default:
       return;

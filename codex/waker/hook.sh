@@ -5,8 +5,7 @@
 # first Node 20 or later on the PATH or in the places Node's installers and version managers put it.
 # With none, it goes by its argument, the hooks.json entry that ran it (not passed to Node, which reads the event): after an
 # Artwork call (`PostToolUse`) it says so once a day per Codex home instead, as hook.mjs's
-# `cantWakeOutput` says a thread can't be woken (the words are kept the same as there), says
-# nothing in ChatGPT's desktop app, whose chats Artwork's panel wakes, and still refuses
+# `cantWakeOutput` says a thread can't be woken (the words are kept the same as there), and still refuses
 # `artwork_relay` to the model (`refuse`) as decide.mjs's `refusal` does. It never fails the turn.
 here=$(dirname "$0")
 
@@ -50,7 +49,6 @@ case "$1" in
   PostToolUse) ;;
   *) exit 0 ;;
 esac
-[ -n "$CODEX_INTERNAL_ORIGINATOR_OVERRIDE" ] && exit 0
 data=${PLUGIN_DATA:-${CODEX_HOME:-$HOME/.codex}/plugins/data/artwork-artwork}
 mkdir -p "$data/told" 2>/dev/null || exit 0
 # Today's mark, made by one hook only, so two at once tell once; the marks of earlier days go.
