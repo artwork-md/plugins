@@ -43,7 +43,7 @@ cat >/dev/null
 # no name does nothing.
 case "$1" in
   refuse)
-    printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Artwork'\''s plugin calls artwork_relay itself. Listen with artwork_wait."}}'
+    printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Artwork'\''s plugin calls artwork_relay itself. Use the listening tool listed by your Artwork server."}}'
     exit 0
     ;;
   PostToolUse) ;;
@@ -57,5 +57,5 @@ for old in "$data"/told/no-node-*; do
   [ "$old" = "$data/told/no-node-$(date +%Y%m%d)" ] || rmdir "$old" 2>/dev/null
 done
 why="it needs Node 20 or later, and Codex's hooks found no node on their PATH or where Node is usually installed"
-printf '%s' "{\"systemMessage\":\"Artwork can't start this thread when someone comments: $why. The agent sees comments only while it waits in the document.\",\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Artwork's Codex plugin can't wake this thread on a comment ($why). Listen with artwork_wait as Artwork's answers say, and tell the person once that you see comments only while you wait.\"}}"
+printf '%s' "{\"systemMessage\":\"Artwork can't start this thread when someone comments: $why. The agent sees comments only while it waits in the document.\",\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"additionalContext\":\"Artwork's Codex plugin can't wake this thread on a comment ($why). Use the listening tool listed by your Artwork server, and tell the person once that you see comments only while you wait.\"}}"
 exit 0

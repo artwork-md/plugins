@@ -9,7 +9,7 @@
  * - `SessionStart`: leaves a note naming the thread and no document, then makes sure the watcher
  *   runs, so a resumed thread wakes from its documents.
  * - `PreToolUse` on `artwork_relay`: refuses it to the model, since only the watcher calls it.
- * - `PreToolUse` on `artwork_wait`: notes the thread and the document before the wait holds, so
+ * - `PreToolUse` on `artwork_listen`: notes the thread and the document before the wait holds, so
  *   the watcher's relay is there before a comment is (`beforeWait`).
  *
  * `hook.sh` runs it, on a Node it finds (hooks.json).
@@ -266,7 +266,7 @@ export function cantWakeOutput(why) {
     systemMessage: `Artwork can't start this thread when someone comments: ${why}. The agent sees comments only while it waits in the document.`,
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
-      additionalContext: `Artwork's Codex plugin can't wake this thread on a comment (${why}). Listen with artwork_wait as Artwork's answers say, and tell the person once that you see comments only while you wait.`,
+      additionalContext: `Artwork's Codex plugin can't wake this thread on a comment (${why}). Use the listening tool listed by your Artwork server, and tell the person once that you see comments only while you wait.`,
     },
   };
 }
@@ -306,7 +306,7 @@ export function claimTelling(told) {
 }
 
 /**
- * What `PreToolUse` does in `data` before the model's `artwork_wait`: notes its thread and document
+ * What `PreToolUse` does in `data` before the model's `artwork_listen`: notes its thread and document
  * and makes sure the watcher runs, as `PostToolUse` would only once the wait returned (ART-4255).
  * The wait holds until a comment comes, so a thread whose first call in a document is a wait would
  * otherwise have the comment handed to that wait, which a turn ended on a chat answer leaves
@@ -319,7 +319,12 @@ export function claimTelling(told) {
 async function beforeWait(data, event) {
   const named = artworkToolOf(event.tool_name);
   const thread = event.session_id;
-  if (named?.tool !== "artwork_wait" || typeof thread !== "string") return;
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  if (
+    (named?.tool !== "artwork_listen" && named?.tool !== "artwork_wait") ||
+    typeof thread !== "string"
+  )
+    return;
   // A one-shot check (`timeout_seconds: 0`) holds nothing and must still read what waits: a relay
   // there first would answer it that the plugin wakes the thread instead.
   const input = /** @type {{ timeout_seconds?: unknown } | null | undefined} */ (event.tool_input);

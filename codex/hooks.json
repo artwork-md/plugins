@@ -21,7 +21,7 @@
         ]
       },
       {
-        "matcher": "^mcp__.+__artwork_wait$",
+        "matcher": "^mcp__.+__artwork_(listen|wait)$",
         "hooks": [
           {
             "type": "command",

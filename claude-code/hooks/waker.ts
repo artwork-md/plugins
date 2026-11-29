@@ -350,7 +350,7 @@ export function isKept(kept: Kept, session: string | null, document: string): bo
 
 /**
  * Why the model's `tool` call is refused, or null: `artwork_relay`, from any Artwork server, which
- * only the waker calls. The model's own `artwork_wait` goes ahead: where the waker waits, the
+ * only the waker calls. The model's own `artwork_listen` goes ahead: where the waker waits, the
  * server answers it that the plugin wakes the session.
  */
 export function refusal(tool: string): string | null {
@@ -366,16 +366,17 @@ export function toolPrefixOf(server: string): string {
   return server.replace(/[^A-Za-z0-9_-]/g, "_");
 }
 
-/** How Claude Code names a server's `artwork_wait`, which only an Artwork server offers. */
-const ARTWORK_WAIT = /^mcp__(.+)__artwork_wait$/;
+/** How Claude Code names a server's `artwork_listen`, which only an Artwork server offers. */
+// COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+const ARTWORK_LISTEN = /^mcp__(.+)__artwork_(?:listen|wait)$/;
 
 /**
  * The other Artwork servers in the session, by how its tools name them: each server but the
- * plugin's own (`own`, as `toolPrefixOf` spells it) that offers `artwork_wait`, sorted.
+ * plugin's own (`own`, as `toolPrefixOf` spells it) that offers `artwork_listen`, sorted.
  */
 export function otherArtworkServers(tools: readonly string[], own: string): string[] {
   const servers = tools.flatMap((tool) => {
-    const server = ARTWORK_WAIT.exec(tool)?.[1];
+    const server = ARTWORK_LISTEN.exec(tool)?.[1];
     return server !== undefined && server !== own ? [server] : [];
   });
   return [...new Set(servers)].sort();
@@ -393,19 +394,24 @@ export function secondServerNotice(servers: readonly string[]): string {
     .map((server) => `"${server}" (its tools start mcp__${server}__)`)
     .join(", ");
   const one = servers.length === 1;
-  return `This session also has Artwork's tools from the MCP server ${named}. Artwork's plugin already brings them, so remove ${one ? "that server" : "those servers"} (/mcp lists ${one ? "it" : "them"}; \`claude mcp remove <name>\`). Until then the plugin won't wake this session when someone comments; artwork_wait still works.`;
+  return `This session also has Artwork's tools from the MCP server ${named}. Artwork's plugin already brings them, so remove ${one ? "that server" : "those servers"} (/mcp lists ${one ? "it" : "them"}; \`claude mcp remove <name>\`). Until then the plugin won't wake this session when someone comments; you can still listen from the chat.`;
 }
 
 /**
  * Why the model's call of `tool` is refused while the plugin stands aside for another Artwork
- * server, or null: another server's `artwork_wait` while a relay call of the plugin's still runs,
+ * server, or null: another server's `artwork_listen` while a relay call of the plugin's still runs,
  * since both could hand one comment over. Its next try, once the relay call ends, goes ahead.
  */
 export function standingAsideRefusal(tool: string, own: string, relaying: boolean): string | null {
   if (!relaying) return null;
-  const server = ARTWORK_WAIT.exec(tool)?.[1];
+  const server = ARTWORK_LISTEN.exec(tool)?.[1];
   if (server === undefined || server === own) return null;
-  return "Artwork's plugin is ending a wait of its own in this session. Call artwork_wait again in a minute.";
+  return "Artwork's plugin is ending a wait of its own in this session. Try the listen again in a minute.";
+}
+
+/** Whether the call listens through this server. */
+export function isListenCall(tool: string, server: string): boolean {
+  return ARTWORK_LISTEN.exec(tool)?.[1] === server;
 }
 
 /**
@@ -416,7 +422,7 @@ export const RELAY_LEFT_MS = 10_000 + 250;
 
 /**
  * How long the model's call of `tool` waits before it checks again: the plugin's own server's
- * `artwork_wait` while the plugin stands aside, for as long as a relay call is still `running`
+ * `artwork_listen` while the plugin stands aside, for as long as a relay call is still `running`
  * there, then for what is left of `RELAY_LEFT_MS` since one ended `since` ms ago, so the wait
  * doesn't hear that the plugin will wake the session; else 0.
  */
@@ -427,6 +433,6 @@ export function heldFor(
   running: boolean,
   since: number,
 ): number {
-  if (!standingAside || tool !== `mcp__${own}__artwork_wait`) return 0;
+  if (!standingAside || !isListenCall(tool, own)) return 0;
   return running ? RELAY_LEFT_MS : Math.max(0, RELAY_LEFT_MS - since);
 }

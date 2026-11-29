@@ -1,7 +1,7 @@
 /**
  * Artwork's Claude Code plugin's hooks module: a comment for the session in an Artwork document
  * starts its turn, with Artwork's relay line, whether the session is idle or busy, with no
- * `artwork_wait` of the agent's own.
+ * `artwork_listen` of the agent's own.
  *
  * - Each Artwork call the session makes names a document it works in (`documentOfCall`); those
  *   are kept per session in the plugin's store, so a resumed session wakes from them too.
@@ -17,14 +17,14 @@
  *   again meanwhile, so a line Claude Code refused, or an answer lost on its way, comes again. Each
  *   line names its wakes' keys, and the module puts no line into the chat whose wakes it already
  *   put there.
- * - The model is never let call `artwork_relay` (`tool.check`, `refusal`). Its own `artwork_wait`
+ * - The model is never let call `artwork_relay` (`tool.check`, `refusal`). Its own `artwork_listen`
  *   goes ahead: where the waker waits, the server answers it that the plugin wakes the session,
  *   and the waker ends a held wait of the model's already running there and waits for it to
  *   return, so only one of them hands a comment over.
  * - A second Artwork server in the session (one the person added beside the plugin's) keeps its
- *   own desk on the server, so its `artwork_wait` and the waker could both hand one comment over.
+ *   own desk on the server, so its `artwork_listen` and the waker could both hand one comment over.
  *   While the session's tools show one (`tool.list`), the waker stands aside: it tells the person
- *   once which server to remove, makes no relay call, and refuses that server's `artwork_wait`
+ *   once which server to remove, makes no relay call, and refuses that server's `artwork_listen`
  *   only while a relay call it made before still runs.
  *
  * `ARTWORK_PLUGIN_LOG`, a file path, writes each step's time there, which is how the hand-over is
@@ -40,6 +40,7 @@ import {
   heldFor,
   idOf,
   isKept,
+  isListenCall,
   isRelayNotice,
   type Kept,
   keptOf,
@@ -187,7 +188,7 @@ let listedTools: readonly string[] = [];
 let others: string[] = [];
 /** The servers the person was told of, so each set is told once. */
 let told = "";
-/** Relay calls running now, which a second server's `artwork_wait` waits for. */
+/** Relay calls running now, which a second server's `artwork_listen` waits for. */
 let relaying = 0;
 /**
  * Each document's relay calls running now, and when its last one ended on the host's clock, by
@@ -565,7 +566,7 @@ export function register(on: On): void {
     // A wait that names no document waits for every document's relay.
     const named = documentOfCall(e.tool, e, "");
     while (true) {
-      if (e.tool !== `mcp__${own}__artwork_wait` || others.length === 0) break;
+      if (!isListenCall(e.tool, own) || others.length === 0) break;
       const now = await $.clock.now().catch(() => Date.now());
       const places = named === null ? [...relayIn.values()] : [relayIn.get(idOf(named))];
       const running = places.some((place) => (place?.running ?? 0) > 0);
