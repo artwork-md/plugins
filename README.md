@@ -10,8 +10,6 @@ The agent's next turn opens with one line that says where to look:
 
 The line names who commented and links to the comment, but never quotes the document. The agent then reads the comment with Artwork's tools and answers it there.
 
-Waking on a comment is in beta and is being turned on account by account. Until it reaches yours, your agent can still work in Artwork with the tools set up below; a comment just won't wake it.
-
 You need an Artwork account. Sign up at [artwork.md](https://artwork.md).
 
 ## Claude Code
