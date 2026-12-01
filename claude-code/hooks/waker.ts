@@ -103,7 +103,9 @@ export const MOST_SESSIONS = 30;
 export const MOST_HANDED = 1000;
 
 /** What starts every relay line, as the server writes it; nothing else is handed over. */
-const RELAY_MARK = "<Artwork relay> ";
+const RELAY_MARK = "[Artwork] ";
+// COMPAT(relay-legacy-mark): added in 2026-11-30, remove after 2027-01-15
+const LEGACY_RELAY_MARK = "<Artwork relay> ";
 
 /**
  * An Artwork tool as Claude Code names it, from any server: Artwork's plugin
@@ -137,6 +139,29 @@ export function documentOfCall(
   return LINK.exec(document)?.[0] ?? document.trim();
 }
 
+/** Names each document a successful call worked in, including individual edit targets. */
+export function documentsOfCall(
+  tool: string,
+  input: Record<string, unknown>,
+  answer: string,
+): string[] {
+  const single = documentOfCall(tool, input, answer);
+  if (artworkToolOf(tool) !== "artwork_edit" || !Array.isArray(input.changes))
+    return single ? [single] : [];
+  const targets = new Set(
+    input.changes.flatMap((change) => {
+      const doc = (change as { document?: unknown } | null)?.document ?? input.document;
+      return typeof doc === "string" ? [doc] : [];
+    }),
+  );
+  const lines = new Set(answer.split("\n"));
+  return [...targets].flatMap((doc) =>
+    targets.size === 1 || lines.has(`Applied to ${doc}.`)
+      ? [LINK.exec(doc)?.[0] ?? doc.trim()]
+      : [],
+  );
+}
+
 /** The id a document's name or link names: what keeps one document's two spellings one wait. */
 export function idOf(document: string): string {
   return /\/d\/([^\s#?/)\]]+)/.exec(document)?.[1] ?? document;
@@ -154,10 +179,14 @@ function structuredWakes(structured: unknown): Wake[] | null {
   if (!Array.isArray(wakes)) return null;
   return wakes.flatMap((one) => {
     const { line, keys } = (one ?? {}) as { line?: unknown; keys?: unknown };
-    if (typeof line !== "string" || !line.startsWith(RELAY_MARK)) return [];
+    if (typeof line !== "string" || /[\r\n]/.test(line)) return [];
+    const message = line.startsWith(LEGACY_RELAY_MARK)
+      ? RELAY_MARK + line.slice(LEGACY_RELAY_MARK.length)
+      : line;
+    if (!message.startsWith(RELAY_MARK)) return [];
     const named = Array.isArray(keys) ? keys.filter((key) => typeof key === "string") : [];
     // A line with no keys could never be told from one already put into the chat.
-    return named.length > 0 ? [{ line, keys: named }] : [];
+    return named.length > 0 ? [{ line: message, keys: named }] : [];
   });
 }
 
@@ -293,7 +322,7 @@ export function relayRefused(error: unknown): boolean {
 
 /** The documents each session works in, kept across its restarts, as `$.store` holds them. */
 export interface Kept {
-  [session: string]: { documents: string[]; at: number };
+  [session: string]: { documents: string[]; at: number; watches?: Record<string, Watch> };
 }
 
 /** `kept` read as the store gave it back: anything else is nothing kept. */
@@ -301,11 +330,22 @@ export function keptOf(stored: unknown): Kept {
   if (typeof stored !== "object" || stored === null || Array.isArray(stored)) return {};
   const kept: Kept = {};
   for (const [session, value] of Object.entries(stored)) {
-    const { documents, at } = (value ?? {}) as { documents?: unknown; at?: unknown };
+    const { documents, at, watches } = (value ?? {}) as {
+      documents?: unknown;
+      at?: unknown;
+      watches?: unknown;
+    };
     if (!Array.isArray(documents) || typeof at !== "number") continue;
     kept[session] = {
       documents: documents.filter((document): document is string => typeof document === "string"),
       at,
+      ...(watches && typeof watches === "object" && !Array.isArray(watches)
+        ? {
+            watches: Object.fromEntries(
+              Object.entries(watches).filter(([, watch]) => isWatch(watch)),
+            ),
+          }
+        : {}),
     };
   }
   return kept;
@@ -316,12 +356,30 @@ export function keptOf(stored: unknown): Kept {
  * the same document spelled another way (its id, or its link): past
  * `MOST_DOCUMENTS` the oldest goes, and past `MOST_SESSIONS` the session seen longest ago.
  */
-export function withDocument(kept: Kept, session: string, document: string, now: number): Kept {
+export function withDocument(
+  kept: Kept,
+  session: string,
+  document: string,
+  now: number,
+  activity?: Activity,
+  began = now,
+): Kept {
   const before = kept[session]?.documents ?? [];
   const id = idOf(document);
   const others = before.filter((one) => idOf(one) !== id);
   const documents = [...others, document].slice(-MOST_DOCUMENTS);
-  const next: Kept = { ...kept, [session]: { documents, at: now } };
+  const previous = kept[session]?.watches ?? {};
+  const previousWatch = (key: string) => (Object.hasOwn(previous, key) ? previous[key] : undefined);
+  const watch = activity && nextWatch(watchOf(kept, session, document, now), activity, now, began);
+  const watches = Object.fromEntries(
+    documents.flatMap((one) => {
+      const key = idOf(one);
+      const value = key === id ? (watch ?? previousWatch(key)) : previousWatch(key);
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
+  const entry = { documents, at: now, ...(Object.keys(watches).length > 0 ? { watches } : {}) };
+  const next: Kept = { ...kept, [session]: entry };
   const sessions = Object.entries(next).sort(([, a], [, b]) => b.at - a.at);
   return Object.fromEntries(sessions.slice(0, MOST_SESSIONS));
 }
@@ -341,11 +399,71 @@ export function mergedKept(stored: Kept, mine: Kept): Kept {
   return Object.fromEntries(sessions.slice(0, MOST_SESSIONS));
 }
 
-/** Whether `document`, in any spelling, is still one of `session`'s kept documents. */
+const PASSIVE_MS = 30 * 60_000;
+export type Activity = "read" | "active" | "listen";
+export type Watch = Exclude<Activity, "read"> | { since: number; until: number };
+
+function isWatch(value: unknown): value is Watch {
+  if (value === "active" || value === "listen") return true;
+  if (!value || typeof value !== "object") return false;
+  const { since, until } = value as { since?: unknown; until?: unknown };
+  return (
+    typeof since === "number" &&
+    Number.isSafeInteger(since) &&
+    typeof until === "number" &&
+    Number.isSafeInteger(until)
+  );
+}
+
+export function activityOf(tool: string | null): Activity | undefined {
+  if (tool === "artwork_read") return "read";
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
+  if (
+    ["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].some(
+      (name) => name === tool,
+    )
+  ) {
+    return "active";
+  }
+  return undefined;
+}
+
+function nextWatch(
+  before: Watch | undefined,
+  activity: Activity,
+  now: number,
+  began: number,
+): Watch {
+  if (activity === "listen" || before === "listen") return "listen";
+  if (activity === "active" || before === "active") return "active";
+  return { since: before?.since ?? began, until: now + PASSIVE_MS };
+}
+
 export function isKept(kept: Kept, session: string | null, document: string): boolean {
   if (session === null) return false;
+  return kept[session]?.documents.some((one) => idOf(one) === idOf(document)) ?? false;
+}
+
+export function watchOf(
+  kept: Kept,
+  session: string,
+  document: string,
+  now: number,
+): Watch | undefined {
   const id = idOf(document);
-  return kept[session]?.documents.some((one) => idOf(one) === id) ?? false;
+  const entry = kept[session];
+  if (!entry || !isKept(kept, session, document)) return undefined;
+  // COMPAT(claude-kept-watch): added in 2026-11-30, remove after 2027-01-15
+  const watch = entry.watches && Object.hasOwn(entry.watches, id) ? entry.watches[id] : "active";
+  return typeof watch === "object" && now >= watch.until ? undefined : watch;
+}
+
+// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+export function watchUnknown(error: unknown): boolean {
+  return /artwork_relay doesn't take the arguments? [^.]*\bwatch\b|unrecognized key[^\n]*["']watch["']/i.test(
+    String(error),
+  );
 }
 
 /**
@@ -435,4 +553,33 @@ export function heldFor(
 ): number {
   if (!standingAside || !isListenCall(tool, own)) return 0;
   return running ? RELAY_LEFT_MS : Math.max(0, RELAY_LEFT_MS - since);
+}
+
+export function relayArguments(
+  document: string,
+  chat: string,
+  watch: Watch,
+  version: string | undefined,
+  supported: { watch: boolean; version: boolean; session: boolean },
+) {
+  return {
+    document,
+    timeout_seconds: HOLD_SECONDS,
+    ...(supported.watch ? { watch } : {}),
+    ...(supported.version && version !== undefined ? { plugin_version: version } : {}),
+    ...(supported.session ? { [SESSION_ARGUMENT]: sessionArgumentOf(chat) } : {}),
+  };
+}
+
+export function startWatch(
+  following: Map<string, { passive: boolean; generation: symbol }>,
+  place: string,
+  watch: Watch | undefined,
+  run: (generation: symbol) => Promise<void>,
+): void {
+  const generation = Symbol("document watch");
+  following.set(place, { passive: typeof watch === "object", generation });
+  void run(generation).finally(() => {
+    if (following.get(place)?.generation === generation) following.delete(place);
+  });
 }

@@ -20,7 +20,7 @@
  * wrong, it exits 0 having printed nothing but a refusal or that a thread can't be woken.
  */
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -38,7 +38,7 @@ import { createConnection } from "node:net";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { connectCodex, loadedThreads, socketOf } from "./codex-socket.mjs";
-import { artworkToolOf, documentOfCall, refusal } from "./decide.mjs";
+import { activityOf, artworkToolOf, documentOfCall, documentsOfCall, refusal } from "./decide.mjs";
 
 /** How long a hook waits for the watcher to answer before starting one. */
 const ANSWER_MS = 300;
@@ -143,7 +143,7 @@ export function startWatcher(data) {
  * Leaves `worked` in `data`'s notes for the watcher, before it is roused: a watcher closing at its
  * idle exit may take the rouse and not act on it, but it starts a watcher again for a note.
  * @param {string} data
- * @param {{ at: number, thread?: string, server?: string, document?: string }} worked
+ * @param {{ at: number, thread?: string, server?: string, document?: string, activity?: import("./decide.mjs").Activity, began?: number | undefined }} worked
  */
 function leaveNote(data, worked) {
   const notes = notesOf(data);
@@ -332,12 +332,34 @@ async function beforeWait(data, event) {
   const document = documentOfCall(named.tool, event.tool_input, undefined);
   if (document === null) return;
   try {
-    leaveNote(data, { thread, server: named.server, document, at: Date.now() });
+    leaveNote(data, { thread, server: named.server, document, at: Date.now(), activity: "listen" });
   } catch {
     // A notes folder no hook can write: the wait goes ahead, and `PostToolUse` tries again.
     return;
   }
   await ensureWatcher(data);
+}
+
+/** @param {string} data @param {{ session_id?: unknown, tool_use_id?: unknown }} event */
+function readStamp(data, event) {
+  const { session_id: thread, tool_use_id: call } = event;
+  if (typeof thread !== "string" || typeof call !== "string") return;
+  const key = createHash("sha256")
+    .update(JSON.stringify([thread, call]))
+    .digest("hex");
+  return join(data, "reads", key);
+}
+
+/** @param {string | undefined} stamp */
+function readStarted(stamp) {
+  if (!stamp) return;
+  try {
+    const at = statSync(stamp).mtimeMs;
+    unlinkSync(stamp);
+    return Math.floor(at);
+  } catch {
+    return;
+  }
 }
 
 /** Reads the hook's input, as Codex writes it to stdin. */
@@ -367,17 +389,27 @@ async function main() {
         );
         return;
       }
-      if (!desktop) await beforeWait(data, event);
+      if (!desktop && activityOf(artworkToolOf(event.tool_name)?.tool ?? "") === "read") {
+        const stamp = readStamp(data, event);
+        if (stamp) {
+          mkdirSync(dirname(stamp), { recursive: true });
+          closeSync(openSync(stamp, "w"));
+        }
+      } else if (!desktop) await beforeWait(data, event);
       return;
     }
     case "PostToolUse": {
       const named = artworkToolOf(event.tool_name);
       const thread = event.session_id;
       if (named === null || typeof thread !== "string") return;
-      const document = documentOfCall(named.tool, event.tool_input, event.tool_response);
-      if (document === null) return;
-      if (!desktop) {
-        leaveNote(data, { thread, server: named.server, document, at: Date.now() });
+      const activity = activityOf(named.tool);
+      const began = activity === "read" ? readStarted(readStamp(data, event)) : undefined;
+      const documents = documentsOfCall(named.tool, event.tool_input, event.tool_response);
+      if (documents.length === 0) return;
+      if (!desktop && activity !== undefined) {
+        const at = Date.now();
+        for (const document of documents)
+          leaveNote(data, { thread, server: named.server, document, at, activity, began });
         await ensureWatcher(data);
       }
       const told = toldFile(data, thread);

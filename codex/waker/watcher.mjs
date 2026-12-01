@@ -51,6 +51,8 @@ import {
   threadOfKey,
   waitKey,
   wakesOf,
+  watchOf,
+  watchUnknown,
   withHanded,
   withWorked,
 } from "./decide.mjs";
@@ -163,13 +165,24 @@ function absorb() {
   for (const name of names) {
     try {
       const worked = JSON.parse(readFileSync(join(notesOf(data), name), "utf8"));
-      const { thread, server, document, at } = worked ?? {};
+      const { thread, server, document, at, activity, began } = worked ?? {};
       if (
         [thread, server, document].every((one) => typeof one === "string") &&
         typeof at === "number"
       ) {
-        state.follows = withWorked(state.follows, { thread, server, document, at }, Date.now());
-        refused.delete(waitKey({ thread, server, document }));
+        state.follows = withWorked(
+          state.follows,
+          { thread, server, document, at, activity, began },
+          Date.now(),
+        );
+        const key = waitKey({ thread, server, document });
+        refused.delete(key);
+        const waiting = waits.get(key);
+        if (waiting?.passive && (activity === "active" || activity === "listen")) {
+          waits.delete(key);
+          waiting.stop = true;
+          waiting.wake?.();
+        }
       } else if (typeof thread === "string") {
         for (const [key, wait] of waits) if (threadOfKey(key) === thread) wait.starts += 1;
         for (const key of refused) if (threadOfKey(key) === thread) refused.delete(key);
@@ -267,11 +280,13 @@ let codex = null;
  * `SessionStart` notes the watcher read while it ran. A refusal answering a call made before the
  * thread's latest start, as "thread not found" for a call Codex got while the thread was closed,
  * says nothing of the thread now (ART-4058).
- * @typedef {{ stop: boolean, wake?: () => void, starts: number }} Wait
+ * @typedef {{ stop: boolean, wake?: () => void, starts: number, passive: boolean }} Wait
  */
 
 /** The waits running, by `waitKey`. @type {Map<string, Wait>} */
 const waits = new Map();
+// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+const watchlessUntil = new Map();
 
 /**
  * Waits in `document` through `thread`'s Artwork server `server`, call after call, queueing each
@@ -284,6 +299,16 @@ async function waitIn(where, connection, wait) {
   const { thread, server, document } = where;
   let failures = 0;
   while (!wait.stop && codex === connection) {
+    const now = Date.now();
+    const watch = watchOf(state.follows, where, now);
+    if (!watch) return;
+    wait.passive = typeof watch === "object";
+    const serverKey = JSON.stringify([thread, server]);
+    const fallback = watchlessUntil.get(serverKey) ?? 0;
+    if (typeof watch === "object" && now < fallback) {
+      await sleep(Math.min(watch.until - now, CHECK_MS), wait);
+      continue;
+    }
     log("relay-call");
     /** @type {unknown} */
     let answer;
@@ -297,7 +322,12 @@ async function waitIn(where, connection, wait) {
           threadId: thread,
           server,
           tool: RELAY_TOOL,
-          arguments: { document, timeout_seconds: HOLD_SECONDS, plugin_version: pluginVersion },
+          arguments: {
+            document,
+            timeout_seconds: HOLD_SECONDS,
+            plugin_version: pluginVersion,
+            ...(now < fallback ? {} : { watch }),
+          },
           // The thread names the session, as Codex's own calls name it, so the server keeps the
           // relay and the thread's own calls one session.
           _meta: { "x-codex-turn-metadata": { thread_id: thread, session_id: thread } },
@@ -314,6 +344,11 @@ async function waitIn(where, connection, wait) {
       // key; its end starts a round, which waits there again if the thread is wanted.
       if (wait.stop) return;
       const why = failed ?? JSON.stringify(/** @type {{ content?: unknown }} */ (answer).content);
+      // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+      if (now >= fallback && watchUnknown(why)) {
+        watchlessUntil.set(serverKey, Date.now() + OFF_PAUSE_MS);
+        continue;
+      }
       if (relayOff(why)) {
         log("relay-off");
         failures = 0;
@@ -335,8 +370,15 @@ async function waitIn(where, connection, wait) {
       continue;
     }
     failures = 0;
+    const live = watchOf(state.follows, where, Date.now());
+    if (!live && typeof watch !== "object") return;
+    if (typeof live === "object" && typeof watch === "object" && live.since !== watch.since)
+      continue;
     const wakes = wakesOf(answer);
     log("relay-answer", String(wakes.length));
+    if (typeof watch === "object" && wakes.length === 0 && Date.now() - now < 1000) {
+      await sleep(1000, wait);
+    }
     for (const wake of wakes) {
       if (alreadyHanded(wake, new Set([...state.handed, ...queueing.keys()]))) {
         log("hand-again");
@@ -529,7 +571,7 @@ async function main() {
       for (const where of wanted) {
         const key = waitKey(where);
         if (waits.has(key)) continue;
-        const wait = { stop: false, starts: 0 };
+        const wait = { stop: false, starts: 0, passive: false };
         waits.set(key, wait);
         void waitIn(where, connection, wait).finally(() => {
           if (waits.get(key) === wait) waits.delete(key);

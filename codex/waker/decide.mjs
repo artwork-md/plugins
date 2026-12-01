@@ -27,7 +27,9 @@ export const KEPT_MS = 7 * 24 * 60 * 60 * 1000;
 export const MOST_HANDED = 1000;
 
 /** What starts every relay line, as the server writes it; nothing else is queued. */
-const RELAY_MARK = "<Artwork relay> ";
+const RELAY_MARK = "[Artwork] ";
+// COMPAT(relay-legacy-mark): added in 2026-11-30, remove after 2027-01-15
+const LEGACY_RELAY_MARK = "<Artwork relay> ";
 
 /** A tool as Codex names it to hooks: `mcp__<server>__<tool>`. */
 const MCP_TOOL = /^mcp__(.+)__(artwork_[a-z_]+)$/;
@@ -78,6 +80,31 @@ export function documentOfCall(tool, input, response) {
 }
 
 /**
+ * Documents an Artwork call worked in, including edit targets without a top-level document.
+ * @param {string} tool @param {unknown} input @param {unknown} response
+ * @returns {string[]}
+ */
+export function documentsOfCall(tool, input, response) {
+  if (/** @type {{ isError?: unknown } | null} */ (response)?.isError === true) return [];
+  const single = documentOfCall(tool, input, response);
+  const { changes, document } =
+    /** @type {{ changes?: unknown, document?: unknown } | null} */ (input) ?? {};
+  if (tool !== "artwork_edit" || !Array.isArray(changes)) return single ? [single] : [];
+  const targets = new Set(
+    changes.flatMap((change) => {
+      const doc = change?.document ?? document;
+      return typeof doc === "string" ? [doc] : [];
+    }),
+  );
+  const lines = new Set(textOf(response).split("\n"));
+  return [...targets].flatMap((doc) =>
+    targets.size === 1 || lines.has(`Applied to ${doc}.`)
+      ? [LINK.exec(doc)?.[0] ?? doc.trim()]
+      : [],
+  );
+}
+
+/**
  * The document `artwork_create`'s answer made: its first line is the new document's id, and its
  * second the link to it, `[title](link)`, whose title may hold any link, so the link is the one the
  * line ends with. That link when it names the id, else the id alone; null for an answer that names
@@ -110,38 +137,82 @@ export function documentKey(server, document) {
   return `${server}/${idOf(document)}`;
 }
 
-/**
- * One Artwork call a thread made in a document, as a hook hands it to the watcher.
- * @typedef {{ thread: string, server: string, document: string, at: number }} Worked
- */
+/** @typedef {"read" | "active" | "listen"} Activity */
+/** @typedef {"active" | "listen" | { since: number, until: number }} Watch */
+/** @typedef {{ thread: string, server: string, document: string, at: number, activity?: Activity, began?: number | undefined }} Worked */
+/** @typedef {Omit<Worked, "activity" | "began"> & { watch?: Watch }} Follow */
+/** @typedef {{ [id: string]: Follow[] }} Follows */
+
+const PASSIVE_MS = 30 * 60_000;
+
+/** @param {string} tool */
+export function activityOf(tool) {
+  if (tool === "artwork_read") return "read";
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
+  if (["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].includes(tool))
+    return "active";
+  return;
+}
+
+/** @param {Follow} follow @param {number} now */
+function isLive(follow, now) {
+  return typeof follow.watch === "object" ? now < follow.watch.until : now - follow.at <= KEPT_MS;
+}
 
 /**
- * Where each document was worked in, by `documentKey`: the threads that worked there, the latest first, each
- * with the server it called and the document as it named it.
- * @typedef {{ [id: string]: { thread: string, server: string, document: string, at: number }[] }} Follows
+ * The current watch for one session in one document.
+ * @param {Follows} follows @param {Pick<Follow, "thread" | "server" | "document">} where @param {number} now
  */
+export function watchOf(follows, where, now) {
+  const one = follows[documentKey(where.server, where.document)]?.find(
+    ({ thread }) => thread === where.thread,
+  );
+  if (!one || !isLive(one, now)) return;
+  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
+  return one.watch ?? "active";
+}
+
+/** @param {Follow | undefined} before @param {Worked} worked @returns {Watch | undefined} */
+function nextWatch(before, { activity, at, began = at }) {
+  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
+  if (activity === undefined) return before?.watch;
+  if (activity === "listen" || before?.watch === "listen") return "listen";
+  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
+  if (
+    activity === "active" ||
+    (before && before.watch === undefined) ||
+    before?.watch === "active"
+  ) {
+    return "active";
+  }
+  const previous = before?.watch;
+  const recent = typeof previous === "object" && at < previous.until;
+  return {
+    since: recent ? Math.min(began, previous.since) : began,
+    until: Math.max(at, before?.at ?? at) + PASSIVE_MS,
+  };
+}
 
 /**
- * `follows` with `worked` added among its document's threads by when each last worked there (a
- * note read late doesn't push out a newer one), keeping `MOST_THREADS` per
- * document and `MOST_DOCUMENTS` documents, and none worked in longer than `KEPT_MS` before `now`.
- * @param {Follows} follows
- * @param {Worked} worked
- * @param {number} now
- * @returns {Follows}
+ * Adds an activity note, keeping the latest spelling and activity time, even when notes arrive
+ * out of order. A read refreshes a passive watch and preserves an active watch.
+ * @param {Follows} follows @param {Worked} worked @param {number} now @returns {Follows}
  */
 export function withWorked(follows, worked, now) {
   const id = documentKey(worked.server, worked.document);
   const before = (follows[id] ?? []).filter((one) => one.thread !== worked.thread);
-  // A thread's later note there wins, whichever was read first.
   const earlier = (follows[id] ?? []).find((one) => one.thread === worked.thread);
+  if (earlier && earlier.at - worked.at >= PASSIVE_MS && worked.activity === "read") return follows;
   const latest = earlier && earlier.at > worked.at ? earlier : worked;
-  const threads = [latest, ...before].sort((a, b) => b.at - a.at).slice(0, MOST_THREADS);
+  const watch = nextWatch(earlier, worked);
+  const { thread, server, document, at } = latest;
+  const updated = { thread, server, document, at, ...(watch === undefined ? {} : { watch }) };
+  const threads = [updated, ...before].sort((a, b) => b.at - a.at).slice(0, MOST_THREADS);
   const next = { ...follows, [id]: threads };
   const kept = Object.entries(next)
     .map(
-      ([key, threads]) =>
-        /** @type {const} */ ([key, threads.filter((one) => now - one.at <= KEPT_MS)]),
+      ([key, threads]) => /** @type {const} */ ([key, threads.filter((one) => isLive(one, now))]),
     )
     .filter(([, threads]) => threads.length > 0)
     .sort(([, a], [, b]) => (b[0]?.at ?? 0) - (a[0]?.at ?? 0))
@@ -163,7 +234,7 @@ export function withWorked(follows, worked, now) {
 export function plan(follows, loaded, now) {
   return Object.values(follows).flatMap((threads) =>
     threads
-      .filter((one) => loaded.has(one.thread) && now - one.at <= KEPT_MS)
+      .filter((one) => loaded.has(one.thread) && isLive(one, now))
       .map((one) => ({ thread: one.thread, server: one.server, document: one.document })),
   );
 }
@@ -194,10 +265,14 @@ function structuredWakes(structured) {
   return wakes.flatMap((one) => {
     const { line, keys } = one ?? {};
     // Only a relay line, on one line, is queued: anything else could pose as the person.
-    if (typeof line !== "string" || !line.startsWith(RELAY_MARK) || /[\r\n]/.test(line)) return [];
+    if (typeof line !== "string" || /[\r\n]/.test(line)) return [];
+    const message = line.startsWith(LEGACY_RELAY_MARK)
+      ? RELAY_MARK + line.slice(LEGACY_RELAY_MARK.length)
+      : line;
+    if (!message.startsWith(RELAY_MARK)) return [];
     const named = Array.isArray(keys) ? keys.filter((key) => typeof key === "string") : [];
     // A line with no keys could never be told from one already queued.
-    return named.length > 0 ? [{ line, keys: named }] : [];
+    return named.length > 0 ? [{ line: message, keys: named }] : [];
   });
 }
 
@@ -287,6 +362,14 @@ export function relayOff(error) {
 export function relayRefused(error) {
   return /isn't approved there yet|refused the \w+ grant|on another server|does not have access|No document at this link|thread not found|unknown thread|unknown (mcp )?server|server[^\n]*not found/i.test(
     String(error),
+  );
+}
+
+/** @param {string} error */
+// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+export function watchUnknown(error) {
+  return /artwork_relay doesn't take the arguments? [^.]*\bwatch\b|unrecognized key[^\n]*["']watch["']/i.test(
+    error,
   );
 }
 

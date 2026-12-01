@@ -33,13 +33,14 @@
  * is why each hook does its own work.
  */
 import {
+  type Activity,
+  activityOf,
   alreadyHanded,
   artworkToolOf,
   documentOfCall,
-  HOLD_SECONDS,
+  documentsOfCall,
   heldFor,
   idOf,
-  isKept,
   isListenCall,
   isRelayNotice,
   type Kept,
@@ -54,6 +55,7 @@ import {
   RELAY_LEFT_MS,
   RELAY_TOOL,
   refusal,
+  relayArguments,
   relayOff,
   relayRefused,
   SESSION_AGAIN_MS,
@@ -62,12 +64,15 @@ import {
   sessionArgumentOf,
   sessionUnknown,
   standingAsideRefusal,
+  startWatch,
   toolPrefixOf,
   VERSION_AGAIN_MS,
   versionOf,
   versionUnknown,
   type Wake,
   wakesOf,
+  watchOf,
+  watchUnknown,
   withDocument,
   withHanded,
 } from "./waker.ts";
@@ -108,13 +113,7 @@ interface On {
     hook: Hook<{ source?: string; session_id?: string }, unknown>,
   ): void;
   (event: "tool.list", hook: Hook<unknown, Listed>): void;
-  (
-    event: "tool.call",
-    hook: Hook<
-      { tool: string; [arg: string]: unknown },
-      { text?: string; deny?: string; isError?: boolean }
-    >,
-  ): void;
+  (event: "tool.call", hook: ToolCall): void;
   (
     event: "tool.check",
     hook: Hook<{ tool: string; input: unknown }, { decision: string; reason?: string }>,
@@ -148,7 +147,7 @@ const ended = new Set<string>();
 /** Documents named since the waker started, for it to begin waiting in. */
 const named: string[] = [];
 /** The documents the waker waits in now, by chat and id (`placeOf`). */
-const following = new Set<string>();
+const following = new Map<string, { passive: boolean; generation: symbol }>();
 /**
  * Each chat's wakes: the keys put into it, the newest last (`withHanded`), and those in lines
  * submitted and not yet settled, since a busy session's submit settles only once the line has run,
@@ -274,9 +273,16 @@ function switchTo($: Host, id: string): void {
  * Adds `document` to `chat`'s documents over what the store holds now, so another process's since
  * stay, and keeps them; a store that refuses keeps nothing for a resume, and this process still wakes.
  */
-async function save($: Host, chat: string, document: string): Promise<void> {
+async function save(
+  $: Host,
+  chat: string,
+  document: string,
+  activity: Activity,
+  began?: number,
+): Promise<void> {
+  const now = await $.clock.now().catch(() => Date.now());
   const stored = keptOf(await $.store.get(SESSIONS).catch(() => undefined));
-  kept = withDocument(mergedKept(stored, kept), chat, document, Date.now());
+  kept = withDocument(mergedKept(stored, kept), chat, document, now, activity, began);
   await $.store.set(SESSIONS, kept).catch(() => undefined);
 }
 
@@ -338,15 +344,17 @@ async function hand($: Host, chat: string, wake: Wake): Promise<void> {
 }
 
 /** Has the waker wait in `document` for the chat now, unless it waits there already. */
-function follow(document: string): void {
+function follow(document: string, activity: Activity): void {
   // Standing aside, the waker takes the session's kept documents up again when it may.
   if (others.length > 0 || session === null) return;
   const id = idOf(document);
   calls.set(id, (calls.get(id) ?? 0) + 1);
   const place = placeOf(session, document);
-  if (following.has(place)) {
+  const current = following.get(place);
+  if (current) {
     resting.get(place)?.();
-    return;
+    if (!current.passive || activity === "read") return;
+    following.delete(place);
   }
   named.push(document);
   rouse?.();
@@ -382,6 +390,64 @@ function followChats(on: On): void {
   });
 }
 
+type ToolCall = Hook<
+  { tool: string; [arg: string]: unknown },
+  { text?: string; deny?: string; isError?: boolean }
+>;
+
+const toolCall: ToolCall = async ($, e, next) => {
+  // Standing aside, the plugin's own server still answers a wait in a document where its relay
+  // holds, or left a moment ago (`RELAY_LEFT_MS`), that the plugin wakes the session, which it
+  // no longer will: the wait starts once the relay call has ended and that window has passed.
+  // Checked again after each pause: a relay call may still run, or one may end meanwhile.
+  // A wait that names no document waits for every document's relay.
+  const named = documentOfCall(e.tool, e, "");
+  while (true) {
+    if (!isListenCall(e.tool, own) || others.length === 0) break;
+    const now = await $.clock.now().catch(() => Date.now());
+    const places = named === null ? [...relayIn.values()] : [relayIn.get(idOf(named))];
+    const running = places.some((place) => (place?.running ?? 0) > 0);
+    const since = now - Math.max(0, ...places.map((place) => place?.ended ?? 0));
+    const held = heldFor(e.tool, own, others.length > 0, running, since);
+    if (held <= 0) break;
+    await $.clock.sleep(held);
+  }
+  // Each call to the plugin's own server names the chat it runs in (`SESSION_ARGUMENT`), so a
+  // new connection of it, after `/mcp` or a resume, keeps its name and threads.
+  const tool = artworkToolOf(e.tool);
+  const activity = activityOf(tool);
+  const chat = tool === null ? null : await current($);
+  const naming = chat !== null && (await namesHere($, e.tool)) ? chat : null;
+  if (activity === "listen" && named && naming && e.timeout_seconds !== 0 && others.length === 0) {
+    await save($, naming, named, activity);
+    if (naming === session) follow(named, activity);
+  }
+  const began = activity === "read" ? await $.clock.now().catch(() => Date.now()) : undefined;
+  let result = await next(
+    naming === null ? e : { ...e, [SESSION_ARGUMENT]: sessionArgumentOf(naming) },
+  );
+  // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. Refused, the call
+  // changed nothing: it goes again without the session.
+  if (naming !== null && result.isError && sessionUnknown(result.text)) {
+    sessionlessUntil = (await $.clock.now().catch(() => Date.now())) + SESSION_AGAIN_MS;
+    result = await next(e);
+  }
+  // Only a call the server answered names a document: one it refused may be on another server.
+  if (artworkToolOf(e.tool) === null || result.deny !== undefined || result.isError) {
+    return result;
+  }
+  const documents = documentsOfCall(e.tool, e, result.text ?? "");
+  if (logPath) await $.fs.write(logPath, logLine("artwork-call", e.tool)).catch(() => undefined);
+  if (chat === null || activity === undefined) return result;
+  // Kept for the chat the call ran in, even one the process left while it ran, so the document
+  // wakes that chat's resume and never the chat that replaced it.
+  for (const document of documents) {
+    await save($, chat, document, activity, began);
+    if (chat === session) follow(document, activity);
+  }
+  return result;
+};
+
 export function register(on: On): void {
   on("session.start", async ($, e, next) => {
     const result = await next(e);
@@ -401,24 +467,28 @@ export function register(on: On): void {
     // that refuses it is asked without it, and with it again `VERSION_AGAIN_MS` later, in case it
     // was updated meanwhile.
     let unversionedUntil = 0;
-    // Named on each relay call, so the server can answer this plugin by its version.
-    const relayArgs = (document: string, now: number, chat: string) => ({
-      document,
-      timeout_seconds: HOLD_SECONDS,
-      ...(version === undefined || now < unversionedUntil ? {} : { plugin_version: version }),
-      ...(now < sessionlessUntil ? {} : { [SESSION_ARGUMENT]: sessionArgumentOf(chat) }),
-    });
+    // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+    let watchlessUntil = 0;
 
     /**
      * Waits in `document` for `chat` while the process is in that chat and it stays one of the
      * chat's documents, handing each line over. Once the process leaves the chat, its call running
      * then runs out, naming it, and hands nothing; the new chat's own waker waits beside it.
      */
-    const followIn = async (via: string, document: string, chat: string): Promise<void> => {
+    const followIn = async (
+      via: string,
+      document: string,
+      chat: string,
+      generation: symbol,
+    ): Promise<void> => {
       let failures = 0;
       const id = idOf(document);
       const place = placeOf(chat, document);
-      while (session === chat && isKept(kept, chat, document) && others.length === 0) {
+      while (
+        session === chat &&
+        others.length === 0 &&
+        following.get(place)?.generation === generation
+      ) {
         // The session's calls here so far, so a pause sees one made while this call ran.
         const called = calls.get(id) ?? 0;
         if (logPath) await $.fs.write(logPath, logLine("relay-call")).catch(() => undefined);
@@ -426,9 +496,22 @@ export function register(on: On): void {
         const now = await $.clock.now().catch(() => Date.now());
         // Checked again with nothing between: a second server, or a switch, during the writes.
         const here = await current($);
-        if (others.length > 0 || here !== chat) break;
+        if (others.length > 0 || here !== chat || following.get(place)?.generation !== generation)
+          break;
         // Built here, so a refusal another document's call met during the write counts.
-        const args = relayArgs(document, now, chat);
+        const watch = watchOf(kept, chat, document, now);
+        if (!watch) return;
+        if (typeof watch === "object" && now < watchlessUntil) {
+          const woken = new Promise<void>((resolve) => resting.set(place, resolve));
+          await Promise.race([$.clock.sleep(Math.min(watch.until, watchlessUntil) - now), woken]);
+          resting.delete(place);
+          continue;
+        }
+        const args = relayArguments(document, chat, watch, version, {
+          watch: now >= watchlessUntil,
+          version: now >= unversionedUntil,
+          session: now >= sessionlessUntil,
+        });
         relaying += 1;
         const relay = relayIn.get(id) ?? { running: 0, ended: 0 };
         relayIn.set(id, relay);
@@ -461,6 +544,11 @@ export function register(on: On): void {
               await $.fs.write(logPath, logLine("relay-unversioned")).catch(() => undefined);
             continue;
           }
+          // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+          if (watchUnknown(why) && args.watch !== undefined) {
+            watchlessUntil = relay.ended + OFF_PAUSE_MS;
+            continue;
+          }
           const off = relayOff(why);
           const refused = !off && relayRefused(why);
           const step = refused ? "relay-refused" : "relay-failed";
@@ -488,6 +576,10 @@ export function register(on: On): void {
         // replaced it: a comment's wake stays unread for that chat's next resume, while a
         // decision's answer, recorded with this answer, waits only in its desk, an hour.
         if ((await current($)) !== chat) break;
+        const live = watchOf(kept, chat, document, relay.ended);
+        if (!live && typeof watch !== "object") break;
+        if (typeof live === "object" && typeof watch === "object" && live.since !== watch.since)
+          continue;
         const wakes = wakesOf(answer);
         if (logPath)
           await $.fs
@@ -495,6 +587,8 @@ export function register(on: On): void {
             .catch(() => undefined);
         // Handed in the order they came, each without waiting for the one before to run.
         for (const wake of wakes) void hand($, chat, wake);
+        if (typeof watch === "object" && wakes.length === 0 && relay.ended - now < 1000)
+          await $.clock.sleep(1000);
       }
     };
 
@@ -539,8 +633,9 @@ export function register(on: On): void {
           for (const document of named.splice(0)) {
             const place = placeOf(chat, document);
             if (following.has(place)) continue;
-            following.add(place);
-            void followIn(via, document, chat).finally(() => following.delete(place));
+            startWatch(following, place, watchOf(kept, chat, document, Date.now()), (generation) =>
+              followIn(via, document, chat, generation),
+            );
           }
         }
         await new Promise<void>((resolve) => {
@@ -558,49 +653,7 @@ export function register(on: On): void {
     return listed;
   });
 
-  on("tool.call", async ($, e, next) => {
-    // Standing aside, the plugin's own server still answers a wait in a document where its relay
-    // holds, or left a moment ago (`RELAY_LEFT_MS`), that the plugin wakes the session, which it
-    // no longer will: the wait starts once the relay call has ended and that window has passed.
-    // Checked again after each pause: a relay call may still run, or one may end meanwhile.
-    // A wait that names no document waits for every document's relay.
-    const named = documentOfCall(e.tool, e, "");
-    while (true) {
-      if (!isListenCall(e.tool, own) || others.length === 0) break;
-      const now = await $.clock.now().catch(() => Date.now());
-      const places = named === null ? [...relayIn.values()] : [relayIn.get(idOf(named))];
-      const running = places.some((place) => (place?.running ?? 0) > 0);
-      const since = now - Math.max(0, ...places.map((place) => place?.ended ?? 0));
-      const held = heldFor(e.tool, own, others.length > 0, running, since);
-      if (held <= 0) break;
-      await $.clock.sleep(held);
-    }
-    // Each call to the plugin's own server names the chat it runs in (`SESSION_ARGUMENT`), so a
-    // new connection of it, after `/mcp` or a resume, keeps its name and threads.
-    const chat = artworkToolOf(e.tool) === null ? null : await current($);
-    const naming = chat !== null && (await namesHere($, e.tool)) ? chat : null;
-    let result = await next(
-      naming === null ? e : { ...e, [SESSION_ARGUMENT]: sessionArgumentOf(naming) },
-    );
-    // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. Refused, the call
-    // changed nothing: it goes again without the session.
-    if (naming !== null && result.isError && sessionUnknown(result.text)) {
-      sessionlessUntil = (await $.clock.now().catch(() => Date.now())) + SESSION_AGAIN_MS;
-      result = await next(e);
-    }
-    // Only a call the server answered names a document: one it refused may be on another server.
-    if (artworkToolOf(e.tool) === null || result.deny !== undefined || result.isError) {
-      return result;
-    }
-    const document = documentOfCall(e.tool, e, result.text ?? "");
-    if (logPath) await $.fs.write(logPath, logLine("artwork-call", e.tool)).catch(() => undefined);
-    if (document === null || chat === null) return result;
-    // Kept for the chat the call ran in, even one the process left while it ran, so the document
-    // wakes that chat's resume and never the chat that replaced it.
-    await save($, chat, document);
-    if (chat === session) follow(document);
-    return result;
-  });
+  on("tool.call", toolCall);
 
   followChats(on);
 
