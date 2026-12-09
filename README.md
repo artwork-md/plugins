@@ -1,6 +1,6 @@
-# Artwork plugins for Claude Code and Codex
+# Artwork plugins
 
-When someone comments for your agent in an [Artwork](https://artwork.md) document, these plugins start the agent's reply in your Claude Code session or Codex thread. You don't send a message, and the agent doesn't have to sit waiting for comments. This works while the app is running on your computer; a comment left while it's closed waits until you open it.
+When someone comments for your agent in an [Artwork](https://artwork.md) document, the Claude Code and Codex plugins start the agent's reply in your Claude Code session or Codex thread. You don't send a message, and the agent doesn't have to sit waiting for comments. This works while the app is running on your computer; a comment left while it's closed waits until you open it.
 
 The agent's next turn opens with one line that says where to look:
 
@@ -9,6 +9,8 @@ The agent's next turn opens with one line that says where to look:
 ```
 
 The line names who commented and links to the comment, but never quotes the document. The agent then reads the comment with Artwork's tools and answers it there.
+
+The Antigravity plugin lets your agent listen for comments in the background while you keep working.
 
 You need an Artwork account. Sign up at [artwork.md](https://artwork.md).
 
@@ -78,9 +80,23 @@ codex plugin marketplace upgrade artwork
 
 Codex asks you to trust the hooks again after each update. Until you do, they don't run, though threads the plugin was already waiting in keep waking.
 
+## Antigravity
+
+Install the plugin from the public repository:
+
+```sh
+git clone https://github.com/artwork-md/plugins.git artwork-plugins
+agy plugin install ./artwork-plugins/antigravity
+```
+
+If you previously added Artwork with `agy mcp add`, disable that entry in `/mcp` so Antigravity uses the plugin's connection. Start a new interactive `agy` session, type `/mcp`, choose the Artwork plugin's server, then select **Authenticate** and approve access in your browser.
+
+Your agent starts listening when it uses Artwork to wait for updates from a document. Antigravity runs that call in the background and Artwork checks for updates for up to 250 seconds per call. A direct MCP connection holds for up to 50 seconds. The plugin contains only configuration.
+
 ## What's in this repository
 
 - `claude-code/`: the Claude Code plugin, Artwork's MCP server and a hooks module that starts the session's turn.
+- `antigravity/`: the Antigravity plugin manifest and hosted MCP configuration.
 - `codex/`: the Codex plugin, hooks and a small Node process that waits for comments through Codex's app server and queues each into its thread.
 - `.claude-plugin/` and `.agents/plugins/`: the marketplace files each app reads.
 

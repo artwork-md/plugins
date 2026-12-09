@@ -1,0 +1,5 @@
+{
+  "name": "artwork",
+  "version": "1.0.0",
+  "description": "Connect to Artwork and listen for comments in the background."
+}

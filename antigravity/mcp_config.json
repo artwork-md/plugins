@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "artwork": {
+      "serverUrl": "https://artwork.md/mcp",
+      "headers": { "artwork-background-listen": "1" },
+      "timeoutSeconds": 600,
+      "tools": { "artwork_listen": { "background": "always" } }
+    }
+  }
+}
