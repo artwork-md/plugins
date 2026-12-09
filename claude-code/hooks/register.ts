@@ -36,6 +36,7 @@ import {
   type Activity,
   activityOf,
   alreadyHanded,
+  answerLost,
   artworkToolOf,
   documentOfCall,
   documentsOfCall,
@@ -75,6 +76,7 @@ import {
   watchUnknown,
   withDocument,
   withHanded,
+  writeTargetsOf,
 } from "./waker.ts";
 
 /** The part of Claude Code's hooks API (2.1.330) this module uses. */
@@ -423,17 +425,34 @@ const toolCall: ToolCall = async ($, e, next) => {
     if (naming === session) follow(named, activity);
   }
   const began = activity === "read" ? await $.clock.now().catch(() => Date.now()) : undefined;
-  let result = await next(
-    naming === null ? e : { ...e, [SESSION_ARGUMENT]: sessionArgumentOf(naming) },
-  );
-  // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. Refused, the call
-  // changed nothing: it goes again without the session.
-  if (naming !== null && result.isError && sessionUnknown(result.text)) {
-    sessionlessUntil = (await $.clock.now().catch(() => Date.now())) + SESSION_AGAIN_MS;
-    result = await next(e);
+  // A write's answer can be lost after the write landed, as when the tool service dies before it
+  // leaves; the reply or answer is still this chat's (ART-4683). So a write whose answer was lost,
+  // not refused, keeps every document its arguments name, as an answered one would.
+  const lost = async () => {
+    if (chat === null || activity !== "active") return;
+    for (const document of writeTargetsOf(e.tool, e)) {
+      await save($, chat, document, activity);
+      if (chat === session) follow(document, activity);
+    }
+  };
+  let result: Awaited<ReturnType<typeof next>>;
+  try {
+    result = await next(
+      naming === null ? e : { ...e, [SESSION_ARGUMENT]: sessionArgumentOf(naming) },
+    );
+    // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. Refused, the call
+    // changed nothing: it goes again without the session.
+    if (naming !== null && result.isError && sessionUnknown(result.text)) {
+      sessionlessUntil = (await $.clock.now().catch(() => Date.now())) + SESSION_AGAIN_MS;
+      result = await next(e);
+    }
+  } catch (error) {
+    if (artworkToolOf(e.tool) !== null) await lost();
+    throw error;
   }
   // Only a call the server answered names a document: one it refused may be on another server.
   if (artworkToolOf(e.tool) === null || result.deny !== undefined || result.isError) {
+    if (result.isError && artworkToolOf(e.tool) !== null && answerLost(result.text)) await lost();
     return result;
   }
   const documents = documentsOfCall(e.tool, e, result.text ?? "");

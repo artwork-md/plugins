@@ -162,6 +162,33 @@ export function documentsOfCall(
   );
 }
 
+/**
+ * The documents a write's arguments name (`artwork_comment`, `artwork_ask`, or each change of an
+ * `artwork_edit`, by its own `document` or the call's), for a write whose answer never came: any of
+ * them may have taken the write. None for any other call.
+ */
+export function writeTargetsOf(tool: string, input: Record<string, unknown>): string[] {
+  const named = artworkToolOf(tool);
+  if (named !== "artwork_comment" && named !== "artwork_ask" && named !== "artwork_edit") return [];
+  const changes = named === "artwork_edit" && Array.isArray(input.changes) ? input.changes : [];
+  const each = changes.map((change) => (change as { document?: unknown } | null)?.document);
+  const targets = (each.length > 0 ? each : [undefined]).map((one) => one ?? input.document);
+  const documents = targets.flatMap((one) =>
+    typeof one === "string" && one.trim() !== "" ? [LINK.exec(one)?.[0] ?? one.trim()] : [],
+  );
+  return [...new Set(documents)];
+}
+
+/**
+ * Whether a failed call's error says its answer was lost rather than refused: Claude Code lost the
+ * connection or gave up waiting (MCP's `ConnectionClosed` -32000 and `RequestTimeout` -32001), so
+ * a write may have landed. Read from the error's start, as Claude Code puts it, so a refusal that
+ * quotes those words says neither.
+ */
+export function answerLost(error: unknown): boolean {
+  return /^(?:\w*Error: )?MCP error -3200[01]: /.test(String(error).trimStart());
+}
+
 /** The id a document's name or link names: what keeps one document's two spellings one wait. */
 export function idOf(document: string): string {
   return /\/d\/([^\s#?/)\]]+)/.exec(document)?.[1] ?? document;
