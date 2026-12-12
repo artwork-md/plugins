@@ -1,37 +1,8 @@
 /**
- * Artwork's Claude Code plugin's hooks module: a comment for the session in an Artwork document
- * starts its turn, with Artwork's relay line, whether the session is idle or busy, with no
- * `artwork_listen` of the agent's own.
- *
- * - Each Artwork call the session makes names a document it works in (`documentOfCall`); those
- *   are kept per session in the plugin's store, so a resumed session wakes from them too.
- * - For each document it waits through `artwork_relay` on the session's own Artwork connection
- *   (`$.mcp.call`, under the grant the session signed in with), call after call, and starts a
- *   turn with each line it answers. It stops waiting in a document the session's newest ones
- *   pushed out, and one the relay refuses, until the session's next Artwork call there.
- * - A line goes in with `$.prompt.submit` as the person's own words: a turn of its own at once
- *   when the session is idle, and once the running turn ends when it is busy. Never appended to
- *   a running turn, which a denied permission prompt ends with the line unread; a submitted line
- *   survives the denial and starts its turn after it.
- * - The server keeps each wake unread until the session's tools read its comment, and offers it
- *   again meanwhile, so a line Claude Code refused, or an answer lost on its way, comes again. Each
- *   line names its wakes' keys, and the module puts no line into the chat whose wakes it already
- *   put there.
- * - The model is never let call `artwork_relay` (`tool.check`, `refusal`). Its own `artwork_listen`
- *   goes ahead: where the waker waits, the server answers it that the plugin wakes the session,
- *   and the waker ends a held wait of the model's already running there and waits for it to
- *   return, so only one of them hands a comment over.
- * - A second Artwork server in the session (one the person added beside the plugin's) keeps its
- *   own desk on the server, so its `artwork_listen` and the waker could both hand one comment over.
- *   While the session's tools show one (`tool.list`), the waker stands aside: it tells the person
- *   once which server to remove, makes no relay call, and refuses that server's `artwork_listen`
- *   only while a relay call it made before still runs.
- *
- * `ARTWORK_PLUGIN_LOG`, a file path, writes each step's time there, which is how the hand-over is
- * timed; it names steps and counts, never what anyone wrote. The hooks module has no Node: files,
- * the clock and the environment go through `$`, and `$` is only ever spelled at its call, which
- * is why each hook does its own work.
+ * Claude Code's Artwork waker keeps each chat's watches, relays between main turns, and
+ * submits each wake once to its chat. ARTWORK_PLUGIN_LOG records timing and counts.
  */
+import { type Host, idleGate, isCliEntrypoint, logLine, type On, type ToolCall } from "./host.ts";
 import {
   type Activity,
   activityOf,
@@ -39,9 +10,11 @@ import {
   answerLost,
   artworkToolOf,
   documentOfCall,
+  documentOrigin,
   documentsOfCall,
   heldFor,
   idOf,
+  isKept,
   isListenCall,
   isRelayNotice,
   type Kept,
@@ -78,55 +51,6 @@ import {
   withHanded,
   writeTargetsOf,
 } from "./waker.ts";
-
-/** The part of Claude Code's hooks API (2.1.330) this module uses. */
-interface McpAnswer {
-  content?: { type?: string; text?: string }[];
-  structuredContent?: unknown;
-  isError?: boolean;
-}
-interface Host {
-  mcp: {
-    connect(server: string): Promise<{ isConnected?: boolean; server?: string; reason?: string }>;
-    call(server: string, tool: string, args?: Record<string, unknown>): Promise<McpAnswer>;
-  };
-  prompt: { submit(prompt: { text: string; asUser: true }): Promise<unknown> };
-  session: { id(): Promise<string> };
-  store: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> };
-  clock: { sleep(ms: number): Promise<void>; now(): Promise<number> };
-  env: { get(name: string): Promise<string | undefined> };
-  fs: {
-    read(path: string): Promise<string>;
-    write(path: string, text: string): Promise<void>;
-  };
-  plugin: { root: string };
-  tool: { list(): Promise<unknown> };
-  ui: { log(text: string): void };
-}
-/** What `tool.list` resolves to: the tools, under `value`, or as they are. */
-type Listed = { value?: { name: string }[] } | { name: string }[] | undefined;
-type Next<E, R> = (event: E) => Promise<R>;
-type Hook<E, R> = ($: Host, e: E, next: Next<E, R>) => Promise<R>;
-interface On {
-  (event: "session.start", hook: Hook<unknown, unknown>): void;
-  (event: "session.end", hook: Hook<{ reason?: string; sessionId?: string }, unknown>): void;
-  (
-    event: "classic.SessionStart",
-    hook: Hook<{ source?: string; session_id?: string }, unknown>,
-  ): void;
-  (event: "tool.list", hook: Hook<unknown, Listed>): void;
-  (event: "tool.call", hook: ToolCall): void;
-  (
-    event: "tool.check",
-    hook: Hook<{ tool: string; input: unknown }, { decision: string; reason?: string }>,
-  ): void;
-  (event: "turn.start", hook: Hook<{ agentId?: string; turnId?: string }, unknown>): void;
-  (
-    event: "prompt.submit",
-    hook: Hook<{ text: string; origin?: { kind?: string } }, { text?: string; drop?: string }>,
-  ): void;
-  (event: "turn.complete", hook: Hook<{ agentId?: string; reason?: string }, unknown>): void;
-}
 
 /** The store key the documents of each session are kept under. */
 const SESSIONS = "sessions";
@@ -191,15 +115,50 @@ let others: string[] = [];
 let told = "";
 /** Relay calls running now, which a second server's `artwork_listen` waits for. */
 let relaying = 0;
+/** The server declined the relay. Allow model waits until a relay retry succeeds. */
+let relayUnavailable = false;
+/** Learned from a creation or a successful relay on the plugin server. */
+let relayOrigin: string | undefined;
+// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
+let watchlessUntil = 0;
 /**
  * Each document's relay calls running now, and when its last one ended on the host's clock, by
  * id (`idOf`): the plugin's own wait in a document waits only for that document's relay.
  */
 const relayIn = new Map<string, { running: number; ended: number }>();
-/** The log's path, when `ARTWORK_PLUGIN_LOG` names one, and its lines so far. */
 let logPath: string | undefined;
-const logged: string[] = [];
 let started = false;
+let inTurn = false;
+let turn = 0;
+const idle = idleGate();
+
+function resumeRelayAfterHook(): void {
+  const completed = turn;
+  idle.openAfterHook(() => !inTurn && turn === completed);
+}
+
+function canRelay(): boolean {
+  if (!ownKnown || others.length > 0 || relayUnavailable) return false;
+  const prefix = `mcp__${own}__`;
+  return (
+    listedTools.includes(prefix + RELAY_TOOL) ||
+    !listedTools.some((name) => name.startsWith(`${prefix}artwork_`))
+  );
+}
+
+function hasWatch(chat: string, now: number): boolean {
+  return (
+    kept[chat]?.documents.some((document) => {
+      const watch = watchOf(kept, chat, document, now);
+      return (
+        watch !== undefined &&
+        (typeof watch !== "object" || now >= watchlessUntil) &&
+        (following.has(placeOf(chat, document)) ||
+          named.some((one) => idOf(one) === idOf(document)))
+      );
+    }) ?? false
+  );
+}
 
 /** The tools' names in what `tool.list` or `$.tool.list` gave. */
 function namesIn(listed: unknown): string[] {
@@ -362,13 +321,6 @@ function follow(document: string, activity: Activity): void {
   rouse?.();
 }
 
-/** The log's text with `event` added at the time now; `$.fs` writes whole files only. */
-function logLine(event: string, detail = ""): string {
-  logged.push(`${Date.now()}\t${event}\t${detail.replace(/[\t\n]/g, " ")}`);
-  if (logged.length > 2000) logged.splice(0, logged.length - 2000);
-  return `${logged.join("\n")}\n`;
-}
-
 /** Follows Claude Code from chat to chat in the process: `/clear` and `/resume` inside it. */
 function followChats(on: On): void {
   // A `/clear` or `/resume` inside the process ends the chat it was in, then starts the next.
@@ -392,17 +344,8 @@ function followChats(on: On): void {
   });
 }
 
-type ToolCall = Hook<
-  { tool: string; [arg: string]: unknown },
-  { text?: string; deny?: string; isError?: boolean }
->;
-
 const toolCall: ToolCall = async ($, e, next) => {
-  // Standing aside, the plugin's own server still answers a wait in a document where its relay
-  // holds, or left a moment ago (`RELAY_LEFT_MS`), that the plugin wakes the session, which it
-  // no longer will: the wait starts once the relay call has ended and that window has passed.
-  // Checked again after each pause: a relay call may still run, or one may end meanwhile.
-  // A wait that names no document waits for every document's relay.
+  // Standing aside, wait for the relevant relays and the server's grace period.
   const named = documentOfCall(e.tool, e, "");
   while (true) {
     if (!isListenCall(e.tool, own) || others.length === 0) break;
@@ -414,20 +357,40 @@ const toolCall: ToolCall = async ($, e, next) => {
     if (held <= 0) break;
     await $.clock.sleep(held);
   }
-  // Each call to the plugin's own server names the chat it runs in (`SESSION_ARGUMENT`), so a
-  // new connection of it, after `/mcp` or a resume, keeps its name and threads.
   const tool = artworkToolOf(e.tool);
   const activity = activityOf(tool);
   const chat = tool === null ? null : await current($);
   const naming = chat !== null && (await namesHere($, e.tool)) ? chat : null;
-  if (activity === "listen" && named && naming && e.timeout_seconds !== 0 && others.length === 0) {
-    await save($, naming, named, activity);
-    if (naming === session) follow(named, activity);
+  const origin = activity === "listen" ? documentOrigin(named) : undefined;
+  const local = origin === undefined || origin === relayOrigin;
+  // Unknown origins can use the model wait. A foreign URL must not replace a local watch by id.
+  const keep = local || (relayOrigin === undefined && named !== null && !isKept(kept, chat, named));
+  if (
+    activity === "listen" &&
+    keep &&
+    named &&
+    chat &&
+    e.timeout_seconds !== 0 &&
+    others.length === 0 &&
+    isListenCall(e.tool, ownKnown ? own : PLUGIN_SERVER)
+  ) {
+    const now = await $.clock.now().catch(() => Date.now());
+    const divert = local && chat === session && canRelay() && hasWatch(chat, now);
+    if (naming || divert) {
+      // Learn the named document and promote an explicit listen before asking the model to yield.
+      await save($, chat, named, activity);
+      if (chat === session) {
+        follow(named, activity);
+        if (divert && canRelay()) {
+          return {
+            deny: "Artwork's plugin is listening for this document. End your turn so the plugin can start its relay and wake this session when something arrives.",
+          };
+        }
+      }
+    }
   }
   const began = activity === "read" ? await $.clock.now().catch(() => Date.now()) : undefined;
-  // A write's answer can be lost after the write landed, as when the tool service dies before it
-  // leaves; the reply or answer is still this chat's (ART-4683). So a write whose answer was lost,
-  // not refused, keeps every document its arguments name, as an answered one would.
+  // A write whose answer was lost may have landed. Keep the named documents (ART-4683).
   const lost = async () => {
     if (chat === null || activity !== "active") return;
     for (const document of writeTargetsOf(e.tool, e)) {
@@ -457,7 +420,13 @@ const toolCall: ToolCall = async ($, e, next) => {
   }
   const documents = documentsOfCall(e.tool, e, result.text ?? "");
   if (logPath) await $.fs.write(logPath, logLine("artwork-call", e.tool)).catch(() => undefined);
-  if (chat === null || activity === undefined) return result;
+  if (chat === null || activity === undefined || !keep) return result;
+  if (
+    tool === "artwork_create" &&
+    e.tool === `mcp__${ownKnown ? own : PLUGIN_SERVER}__artwork_create`
+  ) {
+    relayOrigin = documentOrigin(documents[0] ?? null) ?? relayOrigin;
+  }
   // Kept for the chat the call ran in, even one the process left while it ran, so the document
   // wakes that chat's resume and never the chat that replaced it.
   for (const document of documents) {
@@ -473,6 +442,8 @@ export function register(on: On): void {
     if (started) return result;
     started = true;
     logPath = await $.env.get("ARTWORK_PLUGIN_LOG");
+    // COMPAT(claude-sdk-relay-block): added in 2026-12-11, remove after 2027-06-30
+    if (await isCliEntrypoint($)) idle.disable();
     session = await $.session.id();
     kept = keptOf(await $.store.get(SESSIONS).catch(() => undefined));
     let server: string | null = null;
@@ -486,8 +457,6 @@ export function register(on: On): void {
     // that refuses it is asked without it, and with it again `VERSION_AGAIN_MS` later, in case it
     // was updated meanwhile.
     let unversionedUntil = 0;
-    // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-    let watchlessUntil = 0;
 
     /**
      * Waits in `document` for `chat` while the process is in that chat and it stays one of the
@@ -508,6 +477,7 @@ export function register(on: On): void {
         others.length === 0 &&
         following.get(place)?.generation === generation
       ) {
+        if (idle.pending) await idle.pending;
         // The session's calls here so far, so a pause sees one made while this call ran.
         const called = calls.get(id) ?? 0;
         if (logPath) await $.fs.write(logPath, logLine("relay-call")).catch(() => undefined);
@@ -517,6 +487,7 @@ export function register(on: On): void {
         const here = await current($);
         if (others.length > 0 || here !== chat || following.get(place)?.generation !== generation)
           break;
+        if (idle.pending) continue;
         // Built here, so a refusal another document's call met during the write counts.
         const watch = watchOf(kept, chat, document, now);
         if (!watch) return;
@@ -569,6 +540,7 @@ export function register(on: On): void {
             continue;
           }
           const off = relayOff(why);
+          if (off) relayUnavailable = true;
           const refused = !off && relayRefused(why);
           const step = refused ? "relay-refused" : "relay-failed";
           if (logPath)
@@ -590,6 +562,8 @@ export function register(on: On): void {
           await $.clock.sleep(pauseAfter(failures));
           continue;
         }
+        relayUnavailable = false;
+        relayOrigin = documentOrigin(document) ?? relayOrigin;
         failures = 0;
         // A call answered once the process has left its chat hands nothing to the chat that
         // replaced it: a comment's wake stays unread for that chat's next resume, while a
@@ -662,6 +636,7 @@ export function register(on: On): void {
         });
       }
     })();
+    resumeRelayAfterHook();
     return result;
   });
 
@@ -684,31 +659,41 @@ export function register(on: On): void {
     return { drop: "Artwork's plugin is listening again after a call that failed." };
   });
 
-  // Only the waker calls `artwork_relay`.
   on("tool.check", async ($, e, next) => {
-    const reason = refusal(e.tool) ?? standingAsideRefusal(e.tool, own, relaying > 0);
+    const reason =
+      refusal(e.tool) ?? standingAsideRefusal(e.tool, own, others.length > 0 && relaying > 0);
     if (reason === null) return next(e);
     if (logPath) await $.fs.write(logPath, logLine("refused-to-model")).catch(() => undefined);
     return { decision: "deny", reason };
   });
 
-  // A turn of the main loop runs in the chat `$.session.id()` gives then, for a host that ends a
-  // chat but raises no start of the next.
   on("turn.start", async ($, e, next) => {
-    if (!e.agentId && started) {
+    if (e.agentId) return next(e);
+    inTurn = true;
+    turn += 1;
+    idle.close();
+    if (started) {
       // A chat this process left only while it is in none: a `/resume`'s first turn may still read
       // the chat it left, which must never take the resumed chat's place.
       const id = await $.session.id().catch(() => null);
       if (id !== null && (session === null || !ended.has(id))) switchTo($, id);
     }
-    if (logPath && !e.agentId)
-      await $.fs.write(logPath, logLine("turn-start")).catch(() => undefined);
+    if (logPath) await $.fs.write(logPath, logLine("turn-start")).catch(() => undefined);
     return next(e);
   });
 
   on("turn.complete", async ($, e, next) => {
-    if (logPath && !e.agentId)
+    if (e.agentId) return next(e);
+    const completing = turn;
+    if (logPath)
       await $.fs.write(logPath, logLine("turn-end", e.reason ?? "")).catch(() => undefined);
-    return next(e);
+    try {
+      return await next(e);
+    } finally {
+      if (completing === turn) {
+        inTurn = false;
+        resumeRelayAfterHook();
+      }
+    }
   });
 }

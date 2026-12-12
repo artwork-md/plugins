@@ -121,6 +121,11 @@ export function artworkToolOf(tool: string): string | null {
 /** A document link: `<server>/d/<id>`, with an optional `#thread`. */
 const LINK = /\bhttps?:\/\/[^\s/)\]]+\/d\/[^\s#?/)\]]+/;
 
+/** A document link's origin. A bare id refers to the plugin server. */
+export function documentOrigin(document: string | null): string | undefined {
+  return document?.match(/^https?:\/\/[^/]+/)?.[0];
+}
+
 /**
  * The document an Artwork call works in: its `document` argument (an id, or a link, kept whole so
  * the relay refuses one on another server), or, for `artwork_create`, which names the new
@@ -493,11 +498,7 @@ export function watchUnknown(error: unknown): boolean {
   );
 }
 
-/**
- * Why the model's `tool` call is refused, or null: `artwork_relay`, from any Artwork server, which
- * only the waker calls. The model's own `artwork_listen` goes ahead: where the waker waits, the
- * server answers it that the plugin wakes the session.
- */
+/** The waker reserves `artwork_relay` on every Artwork server. */
 export function refusal(tool: string): string | null {
   return artworkToolOf(tool) === RELAY_TOOL ? "Artwork's plugin calls artwork_relay itself." : null;
 }
