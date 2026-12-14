@@ -148,7 +148,9 @@ const PASSIVE_MS = 30 * 60_000;
 /** @param {string} tool */
 export function activityOf(tool) {
   if (tool === "artwork_read") return "read";
-  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
+  // (recheck: hosted calls log their tool name in mcp_call events; local installs'
+  //  calls aren't counted: log each once per session, and remove once neither shows any)
   if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
   if (["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].includes(tool))
     return "active";

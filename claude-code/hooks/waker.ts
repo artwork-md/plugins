@@ -449,7 +449,9 @@ function isWatch(value: unknown): value is Watch {
 
 export function activityOf(tool: string | null): Activity | undefined {
   if (tool === "artwork_read") return "read";
-  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
+  // (recheck: hosted calls log their tool name in mcp_call events; local installs'
+  //  calls aren't counted: log each once per session, and remove once neither shows any)
   if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
   if (
     ["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].some(
@@ -513,7 +515,10 @@ export function toolPrefixOf(server: string): string {
 }
 
 /** How Claude Code names a server's `artwork_listen`, which only an Artwork server offers. */
-// COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+// COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
+// (recheck: hosted calls log their tool name in mcp_call events; local installs'
+//  calls aren't counted: log each once per session, remove once neither shows any,
+//  and once no supported server lists artwork_wait without artwork_listen, as this finds one)
 const ARTWORK_LISTEN = /^mcp__(.+)__artwork_(?:listen|wait)$/;
 
 /**

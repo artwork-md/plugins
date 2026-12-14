@@ -319,7 +319,9 @@ export function claimTelling(told) {
 async function beforeWait(data, event) {
   const named = artworkToolOf(event.tool_name);
   const thread = event.session_id;
-  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2026-12-20
+  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
+  // (recheck: hosted calls log their tool name in mcp_call events; local installs'
+  //  calls aren't counted: log each once per session, and remove once neither shows any)
   if (
     (named?.tool !== "artwork_listen" && named?.tool !== "artwork_wait") ||
     typeof thread !== "string"
