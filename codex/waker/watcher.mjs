@@ -81,7 +81,6 @@ const data = dataDirOf(env);
 const home = env.CODEX_HOME || join(env.HOME ?? "", ".codex");
 const statePath = join(data, "state.json");
 const logPath = env.ARTWORK_WAKER_LOG;
-const listeningTrace = env.ARTWORK_LISTENING_TRACE === "1";
 
 /** The plugin's version, from its manifest, which each relay call names so the server can tell it. */
 const pluginVersion = (() => {
@@ -316,7 +315,6 @@ async function waitIn(where, connection, wait) {
     /** @type {string | null} */
     let failed = null;
     const started = wait.starts;
-    if (listeningTrace) log("relay-begin", document);
     try {
       answer = await connection.call(
         "mcpServer/tool/call",
@@ -339,10 +337,8 @@ async function waitIn(where, connection, wait) {
     } catch (error) {
       failed = String(error);
     }
-    const isError = /** @type {{ isError?: unknown } | null} */ (answer)?.isError === true;
-    if (listeningTrace)
-      log(failed !== null || isError ? "relay-finish-failed" : "relay-finish", document);
     if (codex !== connection) return;
+    const isError = /** @type {{ isError?: unknown } | null} */ (answer)?.isError === true;
     if (failed !== null || isError) {
       // Stopped while its call was out, the wait ends at once rather than pausing on the thread's
       // key; its end starts a round, which waits there again if the thread is wanted.

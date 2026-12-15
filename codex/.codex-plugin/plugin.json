@@ -1,6 +1,6 @@
 {
   "name": "artwork",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "While Codex is running, a comment for your Codex agent in an Artwork document starts its reply in your thread, without you sending a message.",
   "author": { "name": "Artwork", "url": "https://artwork.md" },
   "homepage": "https://artwork.md",

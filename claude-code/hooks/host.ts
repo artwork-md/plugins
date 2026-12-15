@@ -1,4 +1,7 @@
-/** The Claude Code hooks API, turn gate, and the plugin's timing log. */
+/**
+ * The Claude Code hooks API, turn gate, and the plugin's timing log.
+ * Keep calls that pass `$` in register.ts so Claude Code can verify them (ART-4792).
+ */
 interface McpAnswer {
   content?: { type?: string; text?: string }[];
   structuredContent?: unknown;
@@ -54,13 +57,6 @@ export type ToolCall = Hook<
 
 // Claude Code's hooks worker exposes this timer without Node or DOM types.
 declare function setTimeout(callback: () => void, delay: number): void;
-
-/** Whether Claude Code is running as an interactive terminal CLI rather than an Agent SDK host. */
-export const isCliEntrypoint = ($: Host): Promise<boolean> =>
-  $.env.get("CLAUDE_CODE_ENTRYPOINT").then(
-    (value) => value === "cli",
-    () => false,
-  );
 
 /** Holds new relay calls through startup and each main turn, including its completion hook. */
 export function idleGate() {

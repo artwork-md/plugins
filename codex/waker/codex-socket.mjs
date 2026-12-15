@@ -7,7 +7,7 @@
  * client can't reach a Unix socket.
  *
  * Only what the waker needs: requests and their answers, text frames (fragmented or not), ping and
- * close. A client can also observe server notifications and requests.
+ * close. Notifications the server sends unasked are dropped.
  */
 import { randomBytes } from "node:crypto";
 import { createConnection } from "node:net";
@@ -97,10 +97,9 @@ export function readFrames(buffer) {
  * @param {string} path
  * @param {string} client
  * @param {number} ms
- * @param {(method: string, params: unknown, request: boolean) => void} [observe]
  * @returns {Promise<CodexConnection>}
  */
-export async function connectCodex(path, client, ms, observe) {
+export async function connectCodex(path, client, ms) {
   const socket = createConnection({ path });
   const key = randomBytes(16).toString("base64");
   /** @type {Map<number, { resolve: (value: unknown) => void, reject: (error: Error) => void }>} */
@@ -160,20 +159,11 @@ export async function connectCodex(path, client, ms, observe) {
 
   /** @param {string} text */
   function answered(text) {
-    /** @type {{ id?: unknown, method?: unknown, params?: unknown, result?: unknown, error?: { message?: string } }} */
+    /** @type {{ id?: unknown, result?: unknown, error?: { message?: string } }} */
     let reply;
     try {
       reply = JSON.parse(text);
     } catch {
-      return;
-    }
-    if (typeof reply.method === "string") {
-      const request = typeof reply.id === "number" || typeof reply.id === "string";
-      if (observe) {
-        observe(reply.method, reply.params, request);
-        if (request)
-          send({ id: reply.id, error: { code: -32601, message: "Client request unsupported" } });
-      }
       return;
     }
     if (typeof reply.id !== "number") return;
