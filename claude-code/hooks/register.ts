@@ -2,11 +2,11 @@
  * Claude Code's Artwork waker keeps each chat's watches, relays between main turns, and
  * submits each wake once to its chat. ARTWORK_PLUGIN_LOG records timing and counts.
  */
+import { handoff } from "./handoff.ts";
 import { type Host, idleGate, isCliEntrypoint, logLine, type On, type ToolCall } from "./host.ts";
 import {
   type Activity,
   activityOf,
-  alreadyHanded,
   answerLost,
   artworkToolOf,
   documentOfCall,
@@ -43,12 +43,10 @@ import {
   VERSION_AGAIN_MS,
   versionOf,
   versionUnknown,
-  type Wake,
   wakesOf,
   watchOf,
   watchUnknown,
   withDocument,
-  withHanded,
   writeTargetsOf,
 } from "./waker.ts";
 
@@ -74,13 +72,6 @@ const ended = new Set<string>();
 const named: string[] = [];
 /** The documents the waker waits in now, by chat and id (`placeOf`). */
 const following = new Map<string, { passive: boolean; generation: symbol }>();
-/**
- * Each chat's wakes: the keys put into it, the newest last (`withHanded`), and those in lines
- * submitted and not yet settled, since a busy session's submit settles only once the line has run,
- * and the relay offers it again meanwhile. A chat's own, so a wake handed to one is still handed
- * to another its relay offers it to, as the chat a `/resume` returns to.
- */
-const marks = new Map<string, { handed: Set<string>; pending: Map<string, number> }>();
 /** Wakes the waker when a document is named. */
 let rouse: (() => void) | null = null;
 /**
@@ -127,6 +118,11 @@ let watchlessUntil = 0;
  */
 const relayIn = new Map<string, { running: number; ended: number }>();
 let logPath: string | undefined;
+let listeningTrace = false;
+const hand = handoff(
+  () => session,
+  () => ({ logPath, listeningTrace }),
+);
 let started = false;
 let inTurn = false;
 let turn = 0;
@@ -250,58 +246,6 @@ async function save(
 /** Where the waker of chat `chat` waits in a document, by its id: its key in `following` and `resting`. */
 function placeOf(chat: string, document: string): string {
   return `${chat}\n${idOf(document)}`;
-}
-
-/** Chat `chat`'s wakes, handed and pending. */
-function marksOf(chat: string): { handed: Set<string>; pending: Map<string, number> } {
-  let mine = marks.get(chat);
-  if (!mine) {
-    mine = { handed: new Set(), pending: new Map() };
-    marks.set(chat, mine);
-  }
-  return mine;
-}
-
-/**
- * Hands `wake`'s line to `chat`: a turn of its own, now or once the running turn ends. Its
- * keys not yet handed are pending from the moment it is submitted, since a busy session's
- * submit settles only once the line has run, and the relay offers it again meanwhile; taken,
- * they count as handed; refused, this line lets go of them, and a key no other unsettled line
- * holds comes again at the relay's next offer, while keys already handed stay handed. Once the
- * process has left `chat`, it hands nothing: the wake stays unread for that chat's resume.
- */
-async function hand($: Host, chat: string, wake: Wake): Promise<void> {
-  const { handed, pending } = marksOf(chat);
-  if (alreadyHanded(wake, handed, pending)) {
-    if (logPath) await $.fs.write(logPath, logLine("hand-again")).catch(() => undefined);
-    return;
-  }
-  // Each unsettled line holds its keys, so one settling frees none another still carries.
-  const mine = wake.keys.filter((key) => !handed.has(key));
-  for (const key of mine) pending.set(key, (pending.get(key) ?? 0) + 1);
-  if (logPath)
-    await $.fs
-      .write(logPath, logLine("hand", `${wake.line.length} characters`))
-      .catch(() => undefined);
-  // Checked with nothing between it and the submit, so a switch during the write hands nothing.
-  const taken =
-    session === chat
-      ? await $.prompt.submit({ text: wake.line, asUser: true }).catch((error) => ({
-          deny: String(error),
-        }))
-      : { drop: "left" };
-  for (const key of mine) {
-    const left = (pending.get(key) ?? 1) - 1;
-    if (left > 0) pending.set(key, left);
-    else pending.delete(key);
-  }
-  const refused = taken as { deny?: string; drop?: string } | undefined;
-  if (refused?.deny || refused?.drop) {
-    if (logPath) await $.fs.write(logPath, logLine("hand-refused")).catch(() => undefined);
-    return;
-  }
-  withHanded(handed, wake.keys);
-  if (logPath) await $.fs.write(logPath, logLine("handed")).catch(() => undefined);
 }
 
 /** Has the waker wait in `document` for the chat now, unless it waits there already. */
@@ -442,6 +386,7 @@ export function register(on: On): void {
     if (started) return result;
     started = true;
     logPath = await $.env.get("ARTWORK_PLUGIN_LOG");
+    listeningTrace = logPath !== undefined && (await $.env.get("ARTWORK_LISTENING_TRACE")) === "1";
     // COMPAT(claude-sdk-relay-block): added in 2026-12-11, remove after 2027-06-30
     if (await isCliEntrypoint($)) idle.disable();
     session = await $.session.id();
@@ -506,11 +451,20 @@ export function register(on: On): void {
         const relay = relayIn.get(id) ?? { running: 0, ended: 0 };
         relayIn.set(id, relay);
         relay.running += 1;
+        if (logPath && listeningTrace)
+          await $.fs.write(logPath, logLine("relay-begin", document)).catch(() => undefined);
         const answer = await $.mcp
           .call(via, RELAY_TOOL, args)
           .catch((error: unknown) => ({ isError: true, failed: error }) as const);
         // When it ended, on the clock the hold waits by, before it counts as ended.
         relay.ended = await $.clock.now().catch(() => Date.now());
+        if (logPath && listeningTrace)
+          await $.fs
+            .write(
+              logPath,
+              logLine(answer.isError ? "relay-finish-failed" : "relay-finish", document),
+            )
+            .catch(() => undefined);
         relay.running -= 1;
         relaying -= 1;
         // Ended and past its window, a document's entry goes, so the map holds only live ones.
