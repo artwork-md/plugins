@@ -52,7 +52,6 @@ import {
   waitKey,
   wakesOf,
   watchOf,
-  watchUnknown,
   withHanded,
   withWorked,
 } from "./decide.mjs";
@@ -285,8 +284,6 @@ let codex = null;
 
 /** The waits running, by `waitKey`. @type {Map<string, Wait>} */
 const waits = new Map();
-// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-const watchlessUntil = new Map();
 
 /**
  * Waits in `document` through `thread`'s Artwork server `server`, call after call, queueing each
@@ -303,12 +300,6 @@ async function waitIn(where, connection, wait) {
     const watch = watchOf(state.follows, where, now);
     if (!watch) return;
     wait.passive = typeof watch === "object";
-    const serverKey = JSON.stringify([thread, server]);
-    const fallback = watchlessUntil.get(serverKey) ?? 0;
-    if (typeof watch === "object" && now < fallback) {
-      await sleep(Math.min(watch.until - now, CHECK_MS), wait);
-      continue;
-    }
     log("relay-call");
     /** @type {unknown} */
     let answer;
@@ -326,7 +317,7 @@ async function waitIn(where, connection, wait) {
             document,
             timeout_seconds: HOLD_SECONDS,
             plugin_version: pluginVersion,
-            ...(now < fallback ? {} : { watch }),
+            watch,
           },
           // The thread names the session, as Codex's own calls name it, so the server keeps the
           // relay and the thread's own calls one session.
@@ -344,11 +335,6 @@ async function waitIn(where, connection, wait) {
       // key; its end starts a round, which waits there again if the thread is wanted.
       if (wait.stop) return;
       const why = failed ?? JSON.stringify(/** @type {{ content?: unknown }} */ (answer).content);
-      // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-      if (now >= fallback && watchUnknown(why)) {
-        watchlessUntil.set(serverKey, Date.now() + OFF_PAUSE_MS);
-        continue;
-      }
       if (relayOff(why)) {
         log("relay-off");
         failures = 0;

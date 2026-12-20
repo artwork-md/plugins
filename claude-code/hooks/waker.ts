@@ -32,23 +32,6 @@ export function versionOf(manifest: string | undefined): string | undefined {
   }
 }
 
-// COMPAT(relay-unversioned-server): added in 2026-11-19, remove after 2027-01-31
-/**
- * Whether a relay call failed because its server doesn't take `plugin_version`, as an older server
- * refuses an argument it doesn't name. The waker then calls again at once without it, and names it
- * again `VERSION_AGAIN_MS` later, so a newer plugin still wakes on an older server.
- */
-export function versionUnknown(error: unknown): boolean {
-  return /doesn't take the argument plugin_version\b/.test(String(error));
-}
-
-/**
- * How long after a server refused `plugin_version` the waker names its version again, in case the
- * server was updated meanwhile: on a server that stays old, at most one refused call an hour for
- * each document the waker follows.
- */
-export const VERSION_AGAIN_MS = 60 * 60_000;
-
 /**
  * The argument the plugin adds to each Artwork call its session makes on the plugin's own server,
  * the model's and the waker's: the session, `claude-code:<session id>`. Claude Code names its
@@ -64,32 +47,13 @@ export function sessionArgumentOf(id: string): string {
   return `claude-code:${id}`;
 }
 
-// COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31, by when every local server has run a build that takes _session
-/**
- * Whether a call was refused because its server doesn't take `SESSION_ARGUMENT`, as a server from
- * before it refuses an argument it doesn't name, alone or beside another. The plugin then calls
- * again at once without it, and names it again `SESSION_AGAIN_MS` later. Such a call changed
- * nothing, so calling it again is safe.
- */
-export function sessionUnknown(error: unknown): boolean {
-  return /doesn't take the arguments? (?:[\w.[\]]+, )*_session\b/.test(String(error));
-}
-
-/** How long after a server refused `SESSION_ARGUMENT` the plugin names the session again. */
-export const SESSION_AGAIN_MS = 60 * 60_000;
-
 /**
  * Whether the plugin names its session on call `tool`: an Artwork tool of its own server, which
- * `own` spells as `toolPrefixOf` does, once known, and no longer than `until` refused it. The
- * server is matched whole, so one whose name only starts with the plugin's never hears it.
+ * `own` spells as `toolPrefixOf` does, once known. The server is matched whole, so one whose name
+ * only starts with the plugin's never hears it.
  */
-export function namesSession(
-  tool: string,
-  own: string | null,
-  now: number,
-  until: number,
-): boolean {
-  if (own === null || now < until || !tool.startsWith(`mcp__${own}__`)) return false;
+export function namesSession(tool: string, own: string | null): boolean {
+  if (own === null || !tool.startsWith(`mcp__${own}__`)) return false;
   return /^artwork_[a-z]+(?:_[a-z]+)*$/.test(tool.slice(`mcp__${own}__`.length));
 }
 
@@ -104,8 +68,6 @@ export const MOST_HANDED = 1000;
 
 /** What starts every relay line, as the server writes it; nothing else is handed over. */
 const RELAY_MARK = "[Artwork] ";
-// COMPAT(relay-legacy-mark): added in 2026-11-30, remove after 2027-01-15
-const LEGACY_RELAY_MARK = "<Artwork relay> ";
 
 /**
  * An Artwork tool as Claude Code names it, from any server: Artwork's plugin
@@ -212,13 +174,10 @@ function structuredWakes(structured: unknown): Wake[] | null {
   return wakes.flatMap((one) => {
     const { line, keys } = (one ?? {}) as { line?: unknown; keys?: unknown };
     if (typeof line !== "string" || /[\r\n]/.test(line)) return [];
-    const message = line.startsWith(LEGACY_RELAY_MARK)
-      ? RELAY_MARK + line.slice(LEGACY_RELAY_MARK.length)
-      : line;
-    if (!message.startsWith(RELAY_MARK)) return [];
+    if (!line.startsWith(RELAY_MARK)) return [];
     const named = Array.isArray(keys) ? keys.filter((key) => typeof key === "string") : [];
     // A line with no keys could never be told from one already put into the chat.
-    return named.length > 0 ? [{ line: message, keys: named }] : [];
+    return named.length > 0 ? [{ line, keys: named }] : [];
   });
 }
 
@@ -449,10 +408,7 @@ function isWatch(value: unknown): value is Watch {
 
 export function activityOf(tool: string | null): Activity | undefined {
   if (tool === "artwork_read") return "read";
-  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
-  // (recheck: hosted calls log their tool name in mcp_call events; local installs'
-  //  calls aren't counted: log each once per session, and remove once neither shows any)
-  if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
+  if (tool === "artwork_listen") return "listen";
   if (
     ["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].some(
       (name) => name === tool,
@@ -488,16 +444,8 @@ export function watchOf(
   const id = idOf(document);
   const entry = kept[session];
   if (!entry || !isKept(kept, session, document)) return undefined;
-  // COMPAT(claude-kept-watch): added in 2026-11-30, remove after 2027-01-15
-  const watch = entry.watches && Object.hasOwn(entry.watches, id) ? entry.watches[id] : "active";
+  const watch = entry.watches && Object.hasOwn(entry.watches, id) ? entry.watches[id] : undefined;
   return typeof watch === "object" && now >= watch.until ? undefined : watch;
-}
-
-// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-export function watchUnknown(error: unknown): boolean {
-  return /artwork_relay doesn't take the arguments? [^.]*\bwatch\b|unrecognized key[^\n]*["']watch["']/i.test(
-    String(error),
-  );
 }
 
 /** The waker reserves `artwork_relay` on every Artwork server. */
@@ -515,11 +463,7 @@ export function toolPrefixOf(server: string): string {
 }
 
 /** How Claude Code names a server's `artwork_listen`, which only an Artwork server offers. */
-// COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
-// (recheck: hosted calls log their tool name in mcp_call events; local installs'
-//  calls aren't counted: log each once per session, remove once neither shows any,
-//  and once no supported server lists artwork_wait without artwork_listen, as this finds one)
-const ARTWORK_LISTEN = /^mcp__(.+)__artwork_(?:listen|wait)$/;
+const ARTWORK_LISTEN = /^mcp__(.+)__artwork_listen$/;
 
 /**
  * The other Artwork servers in the session, by how its tools name them: each server but the
@@ -593,14 +537,13 @@ export function relayArguments(
   chat: string,
   watch: Watch,
   version: string | undefined,
-  supported: { watch: boolean; version: boolean; session: boolean },
 ) {
   return {
     document,
     timeout_seconds: HOLD_SECONDS,
-    ...(supported.watch ? { watch } : {}),
-    ...(supported.version && version !== undefined ? { plugin_version: version } : {}),
-    ...(supported.session ? { [SESSION_ARGUMENT]: sessionArgumentOf(chat) } : {}),
+    watch,
+    ...(version !== undefined ? { plugin_version: version } : {}),
+    [SESSION_ARGUMENT]: sessionArgumentOf(chat),
   };
 }
 

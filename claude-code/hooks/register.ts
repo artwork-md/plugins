@@ -32,21 +32,16 @@ import {
   relayArguments,
   relayOff,
   relayRefused,
-  SESSION_AGAIN_MS,
   SESSION_ARGUMENT,
   secondServerNotice,
   sessionArgumentOf,
-  sessionUnknown,
   standingAsideRefusal,
   startWatch,
   toolPrefixOf,
-  VERSION_AGAIN_MS,
   versionOf,
-  versionUnknown,
   type Wake,
   wakesOf,
   watchOf,
-  watchUnknown,
   withDocument,
   withHanded,
   writeTargetsOf,
@@ -104,8 +99,6 @@ let ownKnown = false;
  * first calls, before then or before the person signs in, are named as its later ones are.
  */
 const PLUGIN_SERVER = toolPrefixOf("plugin:artwork:artwork");
-/** Until when, on the host's clock, calls don't name the session: its server refused it then. */
-let sessionlessUntil = 0;
 /** The session's tools as last listed, judged once the plugin's own server is known. */
 let listedTools: readonly string[] = [];
 /** The other Artwork servers the session's tools show, while there are any: the waker stands aside. */
@@ -118,8 +111,6 @@ let relaying = 0;
 let relayUnavailable = false;
 /** Learned from a creation or a successful relay on the plugin server. */
 let relayOrigin: string | undefined;
-// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-let watchlessUntil = 0;
 /**
  * Each document's relay calls running now, and when its last one ended on the host's clock, by
  * id (`idOf`): the plugin's own wait in a document waits only for that document's relay.
@@ -151,7 +142,6 @@ function hasWatch(chat: string, now: number): boolean {
       const watch = watchOf(kept, chat, document, now);
       return (
         watch !== undefined &&
-        (typeof watch !== "object" || now >= watchlessUntil) &&
         (following.has(placeOf(chat, document)) ||
           named.some((one) => idOf(one) === idOf(document)))
       );
@@ -192,9 +182,8 @@ function sawTools($: Host, names: readonly string[]): void {
 }
 
 /** Whether an Artwork call `tool` names its chat (`namesSession`): a call to the plugin's own server, once known, else to the one Claude Code runs for the plugin (`PLUGIN_SERVER`). */
-async function namesHere($: Host, tool: string): Promise<boolean> {
-  const now = await $.clock.now().catch(() => Date.now());
-  return namesSession(tool, ownKnown ? own : PLUGIN_SERVER, now, sessionlessUntil);
+function namesHere(tool: string): boolean {
+  return namesSession(tool, ownKnown ? own : PLUGIN_SERVER);
 }
 
 /**
@@ -359,7 +348,7 @@ const toolCall: ToolCall = async ($, e, next) => {
   const tool = artworkToolOf(e.tool);
   const activity = activityOf(tool);
   const chat = tool === null ? null : await current($);
-  const naming = chat !== null && (await namesHere($, e.tool)) ? chat : null;
+  const naming = chat !== null && namesHere(e.tool) ? chat : null;
   const origin = activity === "listen" ? documentOrigin(named) : undefined;
   const local = origin === undefined || origin === relayOrigin;
   // Unknown origins can use the model wait. A foreign URL must not replace a local watch by id.
@@ -402,12 +391,6 @@ const toolCall: ToolCall = async ($, e, next) => {
     result = await next(
       naming === null ? e : { ...e, [SESSION_ARGUMENT]: sessionArgumentOf(naming) },
     );
-    // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. Refused, the call
-    // changed nothing: it goes again without the session.
-    if (naming !== null && result.isError && sessionUnknown(result.text)) {
-      sessionlessUntil = (await $.clock.now().catch(() => Date.now())) + SESSION_AGAIN_MS;
-      result = await next(e);
-    }
   } catch (error) {
     if (artworkToolOf(e.tool) !== null) await lost();
     throw error;
@@ -452,11 +435,6 @@ export function register(on: On): void {
     const version = versionOf(
       await (async () => $.fs.read(`${$.plugin.root}/${MANIFEST}`))().catch(() => undefined),
     );
-    // COMPAT(relay-unversioned-server): added in 2026-11-19, remove after 2027-01-31, by when every
-    // local server has run a build whose artwork_relay takes plugin_version. Until then, a server
-    // that refuses it is asked without it, and with it again `VERSION_AGAIN_MS` later, in case it
-    // was updated meanwhile.
-    let unversionedUntil = 0;
 
     /**
      * Waits in `document` for `chat` while the process is in that chat and it stays one of the
@@ -481,27 +459,16 @@ export function register(on: On): void {
         // The session's calls here so far, so a pause sees one made while this call ran.
         const called = calls.get(id) ?? 0;
         if (logPath) await $.fs.write(logPath, logLine("relay-call")).catch(() => undefined);
-        // Read after the write, so an hour that ran out meanwhile names the version again.
+        // Read after the write, so a passive watch that ran out meanwhile isn't asked for.
         const now = await $.clock.now().catch(() => Date.now());
         // Checked again with nothing between: a second server, or a switch, during the writes.
         const here = await current($);
         if (others.length > 0 || here !== chat || following.get(place)?.generation !== generation)
           break;
         if (idle.pending) continue;
-        // Built here, so a refusal another document's call met during the write counts.
         const watch = watchOf(kept, chat, document, now);
         if (!watch) return;
-        if (typeof watch === "object" && now < watchlessUntil) {
-          const woken = new Promise<void>((resolve) => resting.set(place, resolve));
-          await Promise.race([$.clock.sleep(Math.min(watch.until, watchlessUntil) - now), woken]);
-          resting.delete(place);
-          continue;
-        }
-        const args = relayArguments(document, chat, watch, version, {
-          watch: now >= watchlessUntil,
-          version: now >= unversionedUntil,
-          session: now >= sessionlessUntil,
-        });
+        const args = relayArguments(document, chat, watch, version);
         relaying += 1;
         const relay = relayIn.get(id) ?? { running: 0, ended: 0 };
         relayIn.set(id, relay);
@@ -519,26 +486,6 @@ export function register(on: On): void {
         }
         if (answer.isError) {
           const why = "failed" in answer ? String(answer.failed) : JSON.stringify(answer.content);
-          // COMPAT(sessionless-server): added in 2026-11-22, remove after 2027-01-31. A server that
-          // doesn't take the session is asked again at once without it.
-          if (sessionUnknown(why)) {
-            sessionlessUntil = relay.ended + SESSION_AGAIN_MS;
-            continue;
-          }
-          // COMPAT(relay-unversioned-server): added in 2026-11-19, remove after 2027-01-31. A server
-          // that doesn't take the version is asked again at once without it, as is a call that
-          // went out with it before another document's refusal.
-          if (versionUnknown(why)) {
-            unversionedUntil = relay.ended + VERSION_AGAIN_MS;
-            if (logPath)
-              await $.fs.write(logPath, logLine("relay-unversioned")).catch(() => undefined);
-            continue;
-          }
-          // COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-          if (watchUnknown(why) && args.watch !== undefined) {
-            watchlessUntil = relay.ended + OFF_PAUSE_MS;
-            continue;
-          }
           const off = relayOff(why);
           if (off) relayUnavailable = true;
           const refused = !off && relayRefused(why);

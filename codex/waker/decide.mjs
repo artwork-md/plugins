@@ -28,8 +28,6 @@ export const MOST_HANDED = 1000;
 
 /** What starts every relay line, as the server writes it; nothing else is queued. */
 const RELAY_MARK = "[Artwork] ";
-// COMPAT(relay-legacy-mark): added in 2026-11-30, remove after 2027-01-15
-const LEGACY_RELAY_MARK = "<Artwork relay> ";
 
 /** A tool as Codex names it to hooks: `mcp__<server>__<tool>`. */
 const MCP_TOOL = /^mcp__(.+)__(artwork_[a-z_]+)$/;
@@ -139,7 +137,7 @@ export function documentKey(server, document) {
 
 /** @typedef {"read" | "active" | "listen"} Activity */
 /** @typedef {"active" | "listen" | { since: number, until: number }} Watch */
-/** @typedef {{ thread: string, server: string, document: string, at: number, activity?: Activity, began?: number | undefined }} Worked */
+/** @typedef {{ thread: string, server: string, document: string, at: number, activity: Activity, began?: number | undefined }} Worked */
 /** @typedef {Omit<Worked, "activity" | "began"> & { watch?: Watch }} Follow */
 /** @typedef {{ [id: string]: Follow[] }} Follows */
 
@@ -148,10 +146,7 @@ const PASSIVE_MS = 30 * 60_000;
 /** @param {string} tool */
 export function activityOf(tool) {
   if (tool === "artwork_read") return "read";
-  // COMPAT(artwork-wait-alias): added in 2026-11-29, remove after 2027-01-17
-  // (recheck: hosted calls log their tool name in mcp_call events; local installs'
-  //  calls aren't counted: log each once per session, and remove once neither shows any)
-  if (tool === "artwork_listen" || tool === "artwork_wait") return "listen";
+  if (tool === "artwork_listen") return "listen";
   if (["artwork_create", "artwork_edit", "artwork_comment", "artwork_ask"].includes(tool))
     return "active";
   return;
@@ -159,6 +154,8 @@ export function activityOf(tool) {
 
 /** @param {Follow} follow @param {number} now */
 function isLive(follow, now) {
+  // A follow with no watch, kept by a watcher from before watches, is never waited in.
+  if (follow.watch === undefined) return false;
   return typeof follow.watch === "object" ? now < follow.watch.until : now - follow.at <= KEPT_MS;
 }
 
@@ -171,23 +168,13 @@ export function watchOf(follows, where, now) {
     ({ thread }) => thread === where.thread,
   );
   if (!one || !isLive(one, now)) return;
-  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
-  return one.watch ?? "active";
+  return one.watch;
 }
 
 /** @param {Follow | undefined} before @param {Worked} worked @returns {Watch | undefined} */
 function nextWatch(before, { activity, at, began = at }) {
-  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
-  if (activity === undefined) return before?.watch;
   if (activity === "listen" || before?.watch === "listen") return "listen";
-  // COMPAT(codex-kept-watch): added in 2026-11-30, remove after 2027-01-15
-  if (
-    activity === "active" ||
-    (before && before.watch === undefined) ||
-    before?.watch === "active"
-  ) {
-    return "active";
-  }
+  if (activity === "active" || before?.watch === "active") return "active";
   const previous = before?.watch;
   const recent = typeof previous === "object" && at < previous.until;
   return {
@@ -268,13 +255,10 @@ function structuredWakes(structured) {
     const { line, keys } = one ?? {};
     // Only a relay line, on one line, is queued: anything else could pose as the person.
     if (typeof line !== "string" || /[\r\n]/.test(line)) return [];
-    const message = line.startsWith(LEGACY_RELAY_MARK)
-      ? RELAY_MARK + line.slice(LEGACY_RELAY_MARK.length)
-      : line;
-    if (!message.startsWith(RELAY_MARK)) return [];
+    if (!line.startsWith(RELAY_MARK)) return [];
     const named = Array.isArray(keys) ? keys.filter((key) => typeof key === "string") : [];
     // A line with no keys could never be told from one already queued.
-    return named.length > 0 ? [{ line: message, keys: named }] : [];
+    return named.length > 0 ? [{ line, keys: named }] : [];
   });
 }
 
@@ -364,14 +348,6 @@ export function relayOff(error) {
 export function relayRefused(error) {
   return /isn't approved there yet|refused the \w+ grant|on another server|does not have access|No document at this link|thread not found|unknown thread|unknown (mcp )?server|server[^\n]*not found/i.test(
     String(error),
-  );
-}
-
-/** @param {string} error */
-// COMPAT(relay-watch-argument): added in 2026-11-30, remove after 2027-01-15
-export function watchUnknown(error) {
-  return /artwork_relay doesn't take the arguments? [^.]*\bwatch\b|unrecognized key[^\n]*["']watch["']/i.test(
-    error,
   );
 }
 
